@@ -193,9 +193,12 @@ impl Checker {
         self.callable_array_target_versions = saved_callable_array_target_versions;
         body_check_result?;
         for pname in &callable_param_names {
+            let key = (function_key.clone(), pname.clone());
+            if self.callable_param_sig_conflicts(&key) {
+                continue;
+            }
             if let Some(sig) = self.callable_sigs.get(pname).cloned() {
-                self.callable_param_sigs
-                    .insert((function_key.clone(), pname.clone()), sig);
+                self.callable_param_sigs.insert(key, sig);
             }
         }
         for (pname, saved_sig, saved_return) in saved_callable_metadata {

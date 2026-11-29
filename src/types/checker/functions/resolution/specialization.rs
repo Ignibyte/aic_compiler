@@ -216,8 +216,7 @@ impl Checker {
                 if let Some((param_name, _)) = param_types.get(seen_idx) {
                     if let Some(sig) = self.resolve_expr_callable_sig(arg, caller_env)? {
                         let key = (name.to_string(), param_name.clone());
-                        if self.callable_param_sigs.get(&key) != Some(&sig) {
-                            self.callable_param_sigs.insert(key, sig);
+                        if self.record_callable_param_sig(key, arg.span, sig) {
                             changed = true;
                         }
                     }
@@ -227,8 +226,7 @@ impl Checker {
                 if let Some((param_name, _)) = param_types.get(seen_idx) {
                     if let Some(sig) = self.resolve_expr_callable_array_sig(arg, caller_env)? {
                         let key = (name.to_string(), param_name.clone());
-                        if self.callable_param_sigs.get(&key) != Some(&sig) {
-                            self.callable_param_sigs.insert(key, sig);
+                        if self.record_callable_param_sig(key, arg.span, sig) {
                             changed = true;
                         }
                     }

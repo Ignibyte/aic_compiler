@@ -134,6 +134,11 @@ pub(crate) struct Checker {
     /// Tracks callable signatures inferred for user-function callable parameters,
     /// keyed by (function_name, param_name).
     pub callable_param_sigs: HashMap<(String, String), FunctionSig>,
+    /// The signature each call site's callable argument gives a user-function callable
+    /// parameter, keyed by (function_name, param_name), then by the site's scope and argument
+    /// span. `callable_param_sigs` holds a parameter's signature only while every site agrees;
+    /// see `record_callable_param_sig`.
+    pub callable_param_sig_sites: HashMap<(String, String), HashMap<(String, Span), FunctionSig>>,
     /// Whether the statement currently being checked was written in a file that opened with
     /// `declare(strict_types=1)`.
     ///
