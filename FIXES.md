@@ -1,6 +1,6 @@
 # Fixes not upstream yet
 
-This fork carries 262 fix and feature commits that upstream elephc (`f355c379ef`) does not have.
+This fork carries 263 fix and feature commits that upstream elephc (`f355c379ef`) does not have.
 14 of them are in an open pull request on [illegalstudio/elephc](https://github.com/illegalstudio/elephc/pulls); the rest are not sent.
 The list should shrink: a row leaves when upstream merges the fix, or fixes the same bug its own way,
 and the fork drops its copy at the next sync.
@@ -271,3 +271,4 @@ Generated from `git log upstream/main..main` and our upstream pull requests. Do 
 | [`8813acd7de`](https://github.com/Ignibyte/aic_compiler/commit/8813acd7de) | fix | - | separate a shared descriptor set in stream_select() | not sent |
 | [`dea39ce97a`](https://github.com/Ignibyte/aic_compiler/commit/dea39ce97a) | fix | - | keep a callable parameter's signature per call site | not sent |
 | [`b8c5a6985f`](https://github.com/Ignibyte/aic_compiler/commit/b8c5a6985f) | fix | - | a scalar local a loop may set to null keeps its entry value | [#2560](https://github.com/illegalstudio/elephc/pull/2560) |
+| [`6e8dcb7200`](https://github.com/Ignibyte/aic_compiler/commit/6e8dcb7200) | fix | - | a DateTime takes the zone its string gives | not sent |
