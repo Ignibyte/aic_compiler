@@ -131,7 +131,7 @@ pub(super) fn prepare_boxed_array_receiver(
 
 /// Transfers the owned payload at the stack top into a unique cell, then retires its old payload.
 /// The new container must already retain every old value needed after publication.
-pub(super) fn install_boxed_array_payload(
+pub(crate) fn install_boxed_array_payload(
     ctx: &mut FunctionContext<'_>,
     array: ValueId,
     tag: u8,

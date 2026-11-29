@@ -8,6 +8,7 @@
 //! - Preserves target-aware ABI handling, runtime calls, and result ownership.
 
 use super::*;
+use crate::codegen::lower_inst::receiver_place::ReceiverPlace;
 
 /// Lowers `stream_isatty(stream)`.
 pub(crate) fn lower_stream_isatty(
@@ -207,6 +208,7 @@ pub(crate) fn lower_stream_select(
     let result_reg = abi::int_result_reg(ctx.emitter);
     for idx in 0..3 {
         let value = expect_operand(inst, idx)?;
+        separate_stream_select_set(ctx, value)?;
         load_stream_select_set_to_result(ctx, value)?;
         abi::emit_push_reg(ctx.emitter, result_reg);
     }
@@ -244,6 +246,85 @@ pub(crate) fn lower_stream_select(
     }
     abi::emit_call_label(ctx.emitter, "__rt_stream_select");
     store_if_result(ctx, inst)
+}
+
+/// Splits a shared `stream_select()` descriptor set before the runtime compacts it in place.
+///
+/// The runtime drops the descriptors that are not ready by rewriting the array it is handed, so
+/// a set still shared with another variable (`$read = $listeners;`) must be copied first, as PHP
+/// separates a by-reference argument before writing it. As for the sort family, the receiver
+/// first gives the split helper an owner of its own (a parameter's copy and a by-reference
+/// parameter are borrowed views, which the helper would otherwise see as unshared), and the unique
+/// copy is published back to the place the set was read from. A boxed set keeps its storage: it
+/// is unboxed only as a borrowed view.
+fn separate_stream_select_set(ctx: &mut FunctionContext<'_>, value: ValueId) -> Result<()> {
+    let helper = match ctx.value_php_type(value)?.codegen_repr() {
+        PhpType::Array(_) => "__rt_array_ensure_unique",
+        PhpType::AssocArray { .. } => "__rt_hash_ensure_unique",
+        PhpType::Mixed | PhpType::Union(_) => return separate_boxed_stream_select_set(ctx, value),
+        _ => return Ok(()),
+    };
+    let receiver = ReceiverPlace::resolve(ctx, value)?;
+    receiver.prepare_consuming_storeback(ctx, value)?;
+    let arg_reg = abi::int_arg_reg_name(ctx.emitter.target, 0);
+    ctx.load_value_to_reg(value, arg_reg)?;
+    abi::emit_call_label(ctx.emitter, helper);
+    ctx.store_result_value(value)?;
+    receiver.store_back_after_consuming_split(ctx, value)
+}
+
+/// Splits a boxed descriptor set (a set local widened to `mixed`, as one copied from a parameter
+/// is) when its cell holds an indexed array, the only boxed set the runtime walks.
+///
+/// The cell is made unique first, as `sort()` does for a boxed receiver, and published back; the
+/// array inside it is then retained, split, and installed in the cell, which retires the old
+/// payload owner. A box holding anything else (`null` for an absent set) is left untouched, and
+/// so is a receiver with no place to publish the split cell to.
+fn separate_boxed_stream_select_set(ctx: &mut FunctionContext<'_>, value: ValueId) -> Result<()> {
+    let receiver = ReceiverPlace::resolve(ctx, value)?;
+    if receiver.require_writable("stream_select").is_err() {
+        return Ok(());
+    }
+    let done = ctx.next_label("stream_select_set_separated");
+    let arg0 = abi::int_arg_reg_name(ctx.emitter.target, 0);
+    let result = abi::int_result_reg(ctx.emitter);
+    ctx.load_value_to_result(value)?;
+    match ctx.emitter.target.arch {
+        Arch::AArch64 => {
+            ctx.emitter.instruction(&format!("cbz x0, {done}"));                // no cell: nothing to split
+            ctx.emitter.instruction("ldr x9, [x0]");                            // read the cell's runtime tag
+            ctx.emitter.instruction("cmp x9, #4");                              // runtime tag 4 = indexed-array payload
+            ctx.emitter.instruction(&format!("b.ne {done}"));                   // a null or other box passes no set to split
+        }
+        Arch::X86_64 => {
+            ctx.emitter.instruction("test rax, rax");                           // no cell: nothing to split
+            ctx.emitter.instruction(&format!("jz {done}"));                     // skip the split for a missing cell
+            ctx.emitter.instruction("cmp QWORD PTR [rax], 4");                  // runtime tag 4 = indexed-array payload
+            ctx.emitter.instruction(&format!("jne {done}"));                    // a null or other box passes no set to split
+        }
+    }
+    receiver.prepare_consuming_storeback(ctx, value)?;
+    ctx.load_value_to_reg(value, arg0)?;
+    abi::emit_call_label(ctx.emitter, "__rt_array_cell_ensure_unique");
+    ctx.store_result_value(value)?;
+    receiver.store_back_after_consuming_split(ctx, value)?;
+    ctx.load_value_to_result(value)?;
+    match ctx.emitter.target.arch {
+        Arch::AArch64 => {
+            ctx.emitter.instruction("ldr x0, [x0, #8]");                        // take the unique cell's indexed-array payload
+        }
+        Arch::X86_64 => {
+            ctx.emitter.instruction("mov rax, QWORD PTR [rax + 8]");            // take the unique cell's indexed-array payload
+        }
+    }
+    abi::emit_incref_if_refcounted(ctx.emitter, &PhpType::Array(Box::new(PhpType::Mixed)));
+    abi::emit_reg_move(ctx.emitter, arg0, result);
+    abi::emit_call_label(ctx.emitter, "__rt_array_ensure_unique");
+    abi::emit_push_reg(ctx.emitter, result);
+    crate::codegen::lower_inst::builtins::arrays::install_boxed_array_payload(ctx, value, 4)?;
+    abi::emit_release_temporary_stack(ctx.emitter, 16);
+    ctx.emitter.label(&done);
+    Ok(())
 }
 
 /// Loads one `stream_select()` descriptor set into the result register as the array pointer the

@@ -7434,6 +7434,47 @@ echo $n1, ":", count($r), ":", $w === null ? "null" : "set", " ", $n2, ":", coun
     assert_eq!(out, "1:1:null 1:1:null 1:1:null 2:1:1\n");
 }
 
+/// Verifies `stream_select()` separates a descriptor set still shared with another variable
+/// before it drops the descriptors that are not ready: a copied local, a chain of copies, a
+/// by-value parameter's copy (a set local widened to `mixed`), a by-reference parameter whose
+/// caller kept a copy, a property's copy, and a boxed `?array` set holding `null` or an array.
+/// The runtime compacted the shared storage in place, so every copy lost the descriptors too.
+/// The socket pair's own stream tables stay live under heap debug, so the split must leave
+/// exactly the leak summary the pair alone leaves.
+#[test]
+fn test_stream_select_separates_a_shared_descriptor_set() {
+    let pair = "<?php\n$p = stream_socket_pair(1, 1, 0);\nfwrite($p[0], \"x\");\n";
+    let out = compile_and_run_with_heap_debug(&format!(
+        r#"{pair}$listeners = [$p[0], $p[1]];
+$read = $listeners; $w = null; $e = null;
+$n = stream_select($read, $w, $e, 0, 0);
+echo $n, ":", count($read), ":", count($listeners), " ";
+$a = [$p[0]]; $b = $a; $c = $b;
+stream_select($b, $w, $e, 0, 0);
+echo count($a), count($b), count($c), " ";
+function readable(array $set): string {{ $r = $set; $r2 = $r; $w = null; $e = null; $n = stream_select($r, $w, $e, 0, 0); return $n . ":" . count($r) . ":" . count($r2) . ":" . count($set); }}
+echo readable([$p[0], $p[1]]), " ";
+function viaRef(array &$set): int {{ $w = null; $e = null; return stream_select($set, $w, $e, 0, 0); }}
+$shared = [$p[0], $p[1]]; $keep = $shared;
+viaRef($shared);
+echo count($shared), ":", count($keep), " ";
+class Sets {{ public array $l = []; public function ready(): string {{ $r = $this->l; $w = null; $e = null; stream_select($r, $w, $e, 0, 0); return count($r) . ":" . count($this->l); }} }}
+$sets = new Sets(); $sets->l = [$p[0], $p[1]];
+echo $sets->ready(), " ";
+function optional(array $set, bool $on): string {{ $r = $set; $w = $on ? [$set[0]] : null; $e = null; $n = stream_select($r, $w, $e, 0, 0); return $n . ":" . count($r) . ":" . count($set) . ":" . ($w === null ? "null" : count($w)); }}
+echo optional([$p[0], $p[1]], false), " ", optional([$p[0], $p[1]], true), "\n";
+"#
+    ));
+    let control = compile_and_run_with_heap_debug(pair);
+    assert!(out.success, "stdout={:?}\nstderr={}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, "1:1:2 101 1:1:2:2 1:2 1:2 1:1:2:null 2:1:2:1\n", "{}", out.stderr);
+    let summary = |stderr: &str| {
+        stderr.lines().find(|line| line.starts_with("HEAP DEBUG: leak summary")).map(str::to_string)
+    };
+    assert!(summary(&control.stderr).is_some(), "{}", control.stderr);
+    assert_eq!(summary(&out.stderr), summary(&control.stderr), "{}", out.stderr);
+}
+
 /// Verifies `stream_select()` sees descriptors above 63. The sets were one 64-bit word with
 /// `nfds = 64`, so a socket opened after 70 files was never examined and its set came back empty.
 #[test]

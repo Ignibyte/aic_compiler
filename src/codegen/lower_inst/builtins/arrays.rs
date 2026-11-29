@@ -105,6 +105,7 @@ pub(crate) use basic::{
     lower_array_unique,
 };
 pub(crate) use push::lower_array_push;
+pub(crate) use boxed_mutation::install_boxed_array_payload;
 pub(crate) use filter::{
     lower_array_filter,
 };
