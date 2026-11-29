@@ -444,16 +444,18 @@ impl Checker {
                 }
                 if ty == PhpType::Callable {
                     if let Some(sig) = self.resolve_expr_callable_sig(arg, caller_env)? {
-                        self.callable_param_sigs.insert(
+                        self.record_callable_param_sig(
                             (name.to_string(), decl.params[arg_idx].clone()),
+                            arg.span,
                             sig,
                         );
                     }
                 }
                 if is_callable_array_type(&ty) {
                     if let Some(sig) = self.resolve_expr_callable_array_sig(arg, caller_env)? {
-                        self.callable_param_sigs.insert(
+                        self.record_callable_param_sig(
                             (name.to_string(), decl.params[arg_idx].clone()),
+                            arg.span,
                             sig,
                         );
                     }

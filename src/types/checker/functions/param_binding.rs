@@ -109,7 +109,7 @@ impl Checker {
                             err.message.as_str(),
                         )
                     })?;
-                self.register_bound_callable_param_sig(owner, sig);
+                self.register_bound_callable_param_sig(owner, arg.span, sig);
                 Ok(())
             }
             ParamBinding::ObjectGuard => Ok(()),
@@ -140,7 +140,7 @@ impl Checker {
                                 err.message.as_str(),
                             )
                         })?;
-                    self.register_bound_callable_param_sig(owner, sig);
+                    self.register_bound_callable_param_sig(owner, arg.span, sig);
                     return Ok(());
                 }
                 self.require_compatible_arg_type(expected, actual, arg.span, context)
@@ -237,14 +237,68 @@ impl Checker {
     fn register_bound_callable_param_sig(
         &mut self,
         owner: Option<(&str, &str)>,
+        span: Span,
         sig: FunctionSig,
     ) {
         let Some((owner_name, param_name)) = owner else {
             return;
         };
         let key = (owner_name.to_string(), param_name.to_string());
-        if self.callable_param_sigs.get(&key) != Some(&sig) {
-            self.callable_param_sigs.insert(key, sig);
-        }
+        self.record_callable_param_sig(key, span, sig);
     }
+
+    /// Records the signature one call site's callable argument gives a user function's callable
+    /// parameter, and returns whether the parameter's recorded signature changed.
+    ///
+    /// The callee checks and lowers `$f(...)` from one signature for every call, so a recorded
+    /// signature is only sound while every call site binds a callable of the same shape. A site
+    /// is keyed by its enclosing scope and the argument's span, so one site refining its own
+    /// signature across checker passes replaces its entry. Once two sites disagree the parameter
+    /// keeps no signature, and the callee calls it through the generic descriptor path, as it
+    /// does a closure read from an array. Before, the last site's signature served every call:
+    /// `describe(fn () => new Html())` then read an object through another closure's `int`.
+    pub(crate) fn record_callable_param_sig(
+        &mut self,
+        key: (String, String),
+        span: Span,
+        sig: FunctionSig,
+    ) -> bool {
+        let site = (self.current_loop_storage_scope.clone(), span);
+        let sites = self.callable_param_sig_sites.entry(key.clone()).or_default();
+        sites.insert(site, sig.clone());
+        if !sites.values().all(|other| callable_sigs_agree(other, &sig)) {
+            return self.callable_param_sigs.remove(&key).is_some();
+        }
+        if self.callable_param_sigs.get(&key) == Some(&sig) {
+            return false;
+        }
+        self.callable_param_sigs.insert(key, sig);
+        true
+    }
+
+    /// Whether two call sites gave a callable parameter signatures that disagree, so it keeps
+    /// none (see `record_callable_param_sig`).
+    pub(crate) fn callable_param_sig_conflicts(&self, key: &(String, String)) -> bool {
+        self.callable_param_sig_sites.get(key).is_some_and(|sites| {
+            let mut sigs = sites.values();
+            sigs.next()
+                .is_some_and(|first| sigs.any(|other| !callable_sigs_agree(first, other)))
+        })
+    }
+}
+
+/// Whether two callables bound to one parameter can be called through the same signature: the
+/// same parameters, by-reference flags, defaults, variadic and return.
+fn callable_sigs_agree(left: &FunctionSig, right: &FunctionSig) -> bool {
+    left.params == right.params
+        && left.ref_params == right.ref_params
+        && left.defaults.len() == right.defaults.len()
+        && left
+            .defaults
+            .iter()
+            .zip(&right.defaults)
+            .all(|(l, r)| l.is_some() == r.is_some())
+        && left.variadic == right.variadic
+        && left.return_type == right.return_type
+        && left.by_ref_return == right.by_ref_return
 }
