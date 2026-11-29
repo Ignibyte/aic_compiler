@@ -1,6 +1,6 @@
 # Fixes not upstream yet
 
-This fork carries 259 fix and feature commits that upstream elephc (`66080cd26d`) does not have.
+This fork carries 260 fix and feature commits that upstream elephc (`f355c379ef`) does not have.
 13 of them are in an open pull request on [illegalstudio/elephc](https://github.com/illegalstudio/elephc/pulls); the rest are not sent.
 The list should shrink: a row leaves when upstream merges the fix, or fixes the same bug its own way,
 and the fork drops its copy at the next sync.
@@ -268,3 +268,4 @@ Generated from `git log upstream/main..main` and our upstream pull requests. Do 
 | [`97cc54f85f`](https://github.com/Ignibyte/aic_compiler/commit/97cc54f85f) | fix | - | functions named null, true or false parse and resolve | not sent |
 | [`3d782ee480`](https://github.com/Ignibyte/aic_compiler/commit/3d782ee480) | fix | - | array_replace() and its siblings take every array operand | not sent |
 | [`4def4bb48f`](https://github.com/Ignibyte/aic_compiler/commit/4def4bb48f) | fix | - | get_debug_type() names anonymous classes without get_parent_class() | not sent |
+| [`8813acd7de`](https://github.com/Ignibyte/aic_compiler/commit/8813acd7de) | fix | - | separate a shared descriptor set in stream_select() | not sent |
