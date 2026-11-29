@@ -4022,3 +4022,50 @@ echo "end\\n";
     );
     assert_eq!(out, "first\nConstant DATE_RFC7231\nConstant DATE_RFC7231\nsecond\nConstant SUNFUNCS_RET_STRING\nConstant DATE_RFC7231\nthird\nConstant DATE_RFC7231\nConstant DATE_RFC7231\nfourth\nConstant SUNFUNCS_RET_STRING\nConstant DATE_RFC7231\nConstant SUNFUNCS_RET_STRING\nConstant DATE_RFC7231\nagain\nConstant SUNFUNCS_RET_STRING\nConstant DATE_RFC7231\nConstant DateTimeInterface::RFC7231\n21\nnew NC\nConstant DATE_RFC7231\n21\n21\nConstant DATE_RFC7231\n21\n21\nConstant MT_RAND_PHP\n1\nend\n");
 }
+
+/// Verifies a date/time string's own zone becomes the object's zone: a UTC offset (`+05:30`,
+/// `+0530`, `-04:00`) is a type-1 offset zone and `Z` the `Z` abbreviation, over the default and
+/// over a `$timezone` argument, as in PHP; the instant and microseconds are unchanged, and
+/// `modify()` keeps the zone while `setTimezone()` replaces it.
+#[test]
+fn test_datetime_string_offset_is_the_objects_zone() {
+    let out = compile_and_run(
+        r#"<?php
+date_default_timezone_set('UTC');
+function show(DateTimeInterface $d): void { echo $d->format('Y-m-d H:i:s.u P e T'), '|', $d->getTimezone()->getName(), '|', $d->getOffset(), "\n"; }
+show(new DateTimeImmutable('2026-11-17 08:30:00.123456+05:30'));
+show(new DateTimeImmutable('2026-11-17 08:30:00+0530'));
+show(new DateTimeImmutable('2026-11-17 08:30:00Z'));
+show(new DateTime('2026-11-17T08:30:00-04:00'));
+show(new DateTimeImmutable('2026-11-17 08:30:00+05:30', new DateTimeZone('Europe/Paris')));
+show(new DateTimeImmutable('2026-11-17 08:30:00'));
+show((new DateTimeImmutable('2026-11-17 08:30:00+05:30'))->modify('+1 day'));
+show((new DateTimeImmutable('2026-11-17 08:30:00+05:30'))->setTimezone(new DateTimeZone('UTC')));
+"#,
+    );
+    assert_eq!(
+        out,
+        "2026-11-17 08:30:00.123456 +05:30 +05:30 GMT+0530|+05:30|19800\n2026-11-17 08:30:00.000000 +05:30 +05:30 GMT+0530|+05:30|19800\n2026-11-17 08:30:00.000000 +00:00 Z Z|Z|0\n2026-11-17 08:30:00.000000 -04:00 -04:00 GMT-0400|-04:00|-14400\n2026-11-17 08:30:00.000000 +05:30 +05:30 GMT+0530|+05:30|19800\n2026-11-17 08:30:00.000000 +00:00 UTC UTC|UTC|0\n2026-11-18 08:30:00.000000 +05:30 +05:30 GMT+0530|+05:30|19800\n2026-11-17 03:00:00.000000 +00:00 UTC UTC|UTC|0\n"
+    );
+}
+
+/// Verifies `DateTimeZone` takes an offset name in any PHP spelling, names it `+HH:MM`, and
+/// reports its offset; a `DateTime` in that zone formats its wall clock there.
+#[test]
+fn test_datetimezone_offset_name() {
+    let out = compile_and_run(
+        r#"<?php
+date_default_timezone_set('UTC');
+$at = new DateTimeImmutable('2026-01-01 00:00:00');
+foreach (['+05:30', '+0530', '+5', '-11', 'UTC', 'Europe/Paris'] as $name) {
+    $zone = new DateTimeZone($name);
+    echo $name, '>', $zone->getName(), ':', $zone->getOffset($at), "\n";
+}
+echo (new DateTimeImmutable('2026-11-17 08:30:00', new DateTimeZone('+05:30')))->format('c'), "\n";
+"#,
+    );
+    assert_eq!(
+        out,
+        "+05:30>+05:30:19800\n+0530>+05:30:19800\n+5>+05:00:18000\n-11>-11:00:-39600\nUTC>UTC:0\nEurope/Paris>Europe/Paris:3600\n2026-11-17T08:30:00+05:30\n"
+    );
+}

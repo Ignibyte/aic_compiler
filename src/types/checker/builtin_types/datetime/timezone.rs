@@ -9,8 +9,10 @@
 
 use super::*;
 
-/// `DateTimeZone::__construct(string $timezone = "UTC")` — stores the identifier verbatim.
+/// `DateTimeZone::__construct(string $timezone = "UTC")` — stores the identifier verbatim, and an
+/// offset spelling (`+5`, `+0530`) as PHP names the zone, `+HH:MM` (#350).
 pub(super) fn datetime_zone_constructor() -> ClassMethod {
+    use crate::synthetic_class::{e_binop, e_static_call, e_str, e_ternary, e_var, s_assign};
     method(
         "__construct",
         vec![(
@@ -20,10 +22,17 @@ pub(super) fn datetime_zone_constructor() -> ClassMethod {
             false,
         )],
         None,
-        vec![assign_this_property(
-            "name",
-            Expr::new(ExprKind::Variable("timezone".to_string()), dummy()),
-        )],
+        vec![
+            s_assign("__offset", e_static_call("DateTime", "__elephc_offset_name", vec![e_var("timezone")])),
+            assign_this_property(
+                "name",
+                e_ternary(
+                    e_binop(e_var("__offset"), BinOp::StrictNotEq, e_str("")),
+                    e_var("__offset"),
+                    e_var("timezone"),
+                ),
+            ),
+        ],
     )
 }
 
@@ -39,6 +48,7 @@ pub(super) fn datetime_zone_get_name() -> ClassMethod {
 /// `Z` specifier for `$datetime->getTimestamp()` (so it is daylight-saving correct), then restores
 /// the previous default. Returns a positive value east of UTC, negative west.
 pub(super) fn datetime_zone_get_offset() -> ClassMethod {
+    use crate::synthetic_class::{e_binop, e_int, e_static_call, e_str};
     let call = |name: &str, args: Vec<Expr>| {
         Expr::new(ExprKind::FunctionCall { name: Name::unqualified(name), args }, dummy())
     };
@@ -66,8 +76,27 @@ pub(super) fn datetime_zone_get_offset() -> ClassMethod {
         vec![
             // $__saved = date_default_timezone_get();
             Stmt::assign("__saved", call("date_default_timezone_get", Vec::new())),
-            // date_default_timezone_set($this->name);
-            expr_stmt(call("date_default_timezone_set", vec![this_property("name")])),
+            // A fixed zone (an abbreviation or an offset name, #350) is applied as the offset it
+            // stands for, as DateTime's own methods do; libc takes neither name.
+            // $__fixed = $this->name !== "UTC" && DateTime::__elephc_abbr_offset($this->name) !== -2147483648;
+            Stmt::assign(
+                "__fixed",
+                e_binop(
+                    e_binop(this_property("name"), BinOp::StrictNotEq, e_str("UTC")),
+                    BinOp::And,
+                    e_binop(
+                        e_static_call("DateTime", "__elephc_abbr_offset", vec![this_property("name")]),
+                        BinOp::StrictNotEq,
+                        e_int(-2_147_483_648),
+                    ),
+                ),
+            ),
+            // date_default_timezone_set(DateTime::__elephc_display_timezone($this->name, $__fixed));
+            expr_stmt(call("date_default_timezone_set", vec![e_static_call(
+                "DateTime",
+                "__elephc_display_timezone",
+                vec![this_property("name"), var("__fixed")],
+            )])),
             // $__off = intval(date("Z", $datetime->getTimestamp()));
             Stmt::assign("__off", call("intval", vec![call("date", vec![z_spec, dt_ts])])),
             // date_default_timezone_set($__saved);  (restore the previous default)

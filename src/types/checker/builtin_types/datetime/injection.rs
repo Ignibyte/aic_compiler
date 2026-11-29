@@ -165,6 +165,8 @@ pub(crate) fn inject_builtin_datetime(
         methods.push(datetime_gettimeofday());
         methods.push(datetime_strftime());
         methods.push(datetime_extract_micros());
+        methods.push(datetime_offset_name());
+        methods.push(datetime_string_zone());
         methods.push(datetime_strip_micros());
         methods.push(datetime_extract_modify_micros());
         methods.push(datetime_strip_modify_micros());

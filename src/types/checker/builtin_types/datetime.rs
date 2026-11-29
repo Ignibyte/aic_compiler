@@ -127,6 +127,8 @@ mod bodies_oracle {
             ("MODIFY_PREAMBLE_SRC", setters::MODIFY_PREAMBLE_SRC.to_string(), bodies::modify_preamble()),
             ("STRFTIME_SRC", strftime::STRFTIME_SRC.to_string(), bodies::strftime()),
             ("EXTRACT_MICROS_SRC", strftime::EXTRACT_MICROS_SRC.to_string(), bodies::extract_micros()),
+            ("OFFSET_NAME_SRC", basics::OFFSET_NAME_SRC.to_string(), bodies::offset_name()),
+            ("STRING_ZONE_SRC", basics::STRING_ZONE_SRC.to_string(), bodies::string_zone()),
             ("STRIP_MICROS_SRC", strftime::STRIP_MICROS_SRC.to_string(), bodies::strip_micros()),
             ("EXTRACT_MODIFY_MICROS_SRC", strftime::EXTRACT_MODIFY_MICROS_SRC.to_string(), bodies::extract_modify_micros()),
             ("STRIP_MODIFY_MICROS_SRC", strftime::STRIP_MODIFY_MICROS_SRC.to_string(), bodies::strip_modify_micros()),
