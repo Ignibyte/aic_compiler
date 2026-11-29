@@ -190,6 +190,8 @@ pub enum BuiltinArgumentLowering {
     /// the receiver and the replacement, which is why it is a registry-owned strategy rather
     /// than a per-argument rule.
     ArraySplice,
+    /// Keep write-only output operands boxed so reading their place creates no payload lease.
+    WriteOnlyMixedOutputs(&'static [usize]),
     /// Type an unannotated `xml_set_*_handler()` closure's parameters from the SAX event
     /// it receives, so the EIR closure signature matches what the checker hook validated.
     XmlHandlerSetter,
@@ -366,10 +368,10 @@ pub trait BuiltinLoweringContext {
         span: Option<Span>,
     ) -> LoweredBuiltinValue;
 
-    /// Emits a direct call to a PHP function declared by the program (or an injected
-    /// prelude) under its canonical lowercase name. The operands must already have the
-    /// callee's parameter representations: this is the composition primitive for a
-    /// builtin whose semantics live in prelude-declared PHP, not a coercing call.
+    /// Emits a direct call to a PHP function declared by the program or an injected prelude.
+    /// The name is canonical lowercase and visible operands already use callee representations.
+    /// Lowering adds hidden backtrace metadata while preserving caller-owned operands.
+    /// This composes builtins whose semantics live in prelude-declared PHP.
     fn emit_user_call(
         &mut self,
         name: &str,
@@ -575,7 +577,12 @@ pub const fn pcntl_semantics(target: crate::ir::PcntlRuntime) -> BuiltinSemantic
     BuiltinSemantics {
         validation: BuiltinValidation::Shared(validate_pcntl_scalar_arguments),
         result_type: BuiltinResultType::Declared,
-        effects: BuiltinEffects::Static(target.effects()),
+        effects: match target {
+            crate::ir::PcntlRuntime::StrError | crate::ir::PcntlRuntime::PosixStrError => {
+                BuiltinEffects::Shared(pcntl_strerror_effects)
+            }
+            _ => BuiltinEffects::Static(target.effects()),
+        },
         result_ownership: target.result_ownership(),
         requirements: BuiltinRequirements::Static(&[BuiltinRequirement::Bridge("elephc_pcntl")]),
         target_strategy: BuiltinTargetStrategy::RuntimeCall,
@@ -587,6 +594,21 @@ pub const fn pcntl_semantics(target: crate::ir::PcntlRuntime) -> BuiltinSemantic
         ),
         lowering: BuiltinLowering::Runtime(RuntimeCallTarget::Pcntl(target)),
     }
+}
+
+/// Adds `MAY_THROW` to the strerror allocation when the operand can be a refused string.
+///
+/// The `int` parameter guard throws `TypeError` for non-numeric strings and for boxed arrays,
+/// objects, resources and closures before the bridge runs, so a store before the call must stay
+/// visible to a catch block. Only int-like operands keep the throw-free contract.
+fn pcntl_strerror_effects(input: &BuiltinSemanticInput<'_>) -> Effects {
+    let effects = crate::ir::PcntlRuntime::StrError.effects();
+    if input.arg_types.iter().any(|ty| {
+        matches!(ty.codegen_repr(), PhpType::Str | PhpType::Mixed | PhpType::Union(_))
+    }) {
+        return effects | Effects::MAY_THROW;
+    }
+    effects
 }
 
 /// Rejects values that the PCNTL scalar ABI cannot coerce through PHP integer semantics.

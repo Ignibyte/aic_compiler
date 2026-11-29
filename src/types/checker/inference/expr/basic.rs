@@ -32,15 +32,32 @@ impl Checker {
             ExprKind::StringLiteral(_) => Ok(PhpType::Str),
             ExprKind::IntLiteral(_) => Ok(PhpType::Int),
             ExprKind::FloatLiteral(_) => Ok(PhpType::Float),
+            // `$GLOBALS` is the program's global symbol table projected as an array. It is
+            // not an ordinary variable, so it never produces the undefined-variable warning.
+            ExprKind::Variable(name) if name == "GLOBALS" => Ok(PhpType::AssocArray {
+                key: Box::new(PhpType::Str),
+                value: Box::new(PhpType::Mixed),
+            }),
             ExprKind::Variable(name) => {
-                let ty = self.variable_type_or_eval_dynamic(name, expr.span, env)?;
+                let ty = match self.variable_type_or_eval_dynamic(name, expr.span, env) {
+                    Ok(ty) => ty,
+                    // PHP 8 reads an undefined variable as `null` and raises E_WARNING. The
+                    // warning is emitted by EIR lowering at the read site so it carries the
+                    // caller's file/line and participates in `@` suppression and handlers.
+                    Err(error) if !self.strict_locals
+                        && error.message.starts_with("Undefined variable: $") => PhpType::Void,
+                    Err(error) => return Err(error),
+                };
+                let ty = self.promotable_array_value_view(name, expr.span, ty);
                 self.record_local_value_read(name, expr.span, &ty, env);
                 Ok(ty)
             }
             ExprKind::Negate(inner) => {
                 let ty = self.infer_type(inner, env)?;
-                if crate::types::object_operators::binary_plan(&crate::parser::ast::BinOp::Sub, &PhpType::Int, &ty).is_some() {
-                    return Ok(ty);
+                if let Some(plan) = crate::types::object_operators::binary_plan_with_classes(
+                    &crate::parser::ast::BinOp::Sub, &PhpType::Int, &ty, &self.classes,
+                ) {
+                    return Ok(plan.result_type(&crate::parser::ast::BinOp::Sub));
                 }
                 match ty {
                     PhpType::Int => {
@@ -74,7 +91,19 @@ impl Checker {
                 Ok(PhpType::Int)
             }
             ExprKind::PreIncrement(name) | ExprKind::PreDecrement(name) => match env.get(name) {
-                Some(ty) if crate::types::object_operators::operator_class(ty).is_some() => Ok(ty.clone()),
+                Some(ty) if crate::types::object_operators::binary_plan_with_classes(
+                    &crate::parser::ast::BinOp::Add, ty, &PhpType::Int, &self.classes,
+                ).is_some() => {
+                    let plan = crate::types::object_operators::binary_plan_with_classes(
+                        &crate::parser::ast::BinOp::Add, ty, &PhpType::Int, &self.classes,
+                    ).unwrap();
+                    let result = plan.result_type(&crate::parser::ast::BinOp::Add);
+                    if result.is_int_float_union() {
+                        self.reject_unboxable_native_incdec(name, ty, expr.span)?;
+                        self.record_string_incdec_local(name);
+                    }
+                    Ok(result)
+                },
                 Some(PhpType::Int) => Ok(if self.has_fixed_tagged_reference_storage(name, env) {
                     PhpType::Int
                 } else { PhpType::Mixed }),
@@ -106,7 +135,18 @@ impl Checker {
                 )),
             },
             ExprKind::PostIncrement(name) | ExprKind::PostDecrement(name) => match env.get(name) {
-                Some(ty) if crate::types::object_operators::operator_class(ty).is_some() => Ok(ty.clone()),
+                Some(ty) if crate::types::object_operators::binary_plan_with_classes(
+                    &crate::parser::ast::BinOp::Add, ty, &PhpType::Int, &self.classes,
+                ).is_some() => {
+                    let plan = crate::types::object_operators::binary_plan_with_classes(
+                        &crate::parser::ast::BinOp::Add, ty, &PhpType::Int, &self.classes,
+                    ).unwrap();
+                    if plan.result_type(&crate::parser::ast::BinOp::Add).is_int_float_union() {
+                        self.reject_unboxable_native_incdec(name, ty, expr.span)?;
+                        self.record_string_incdec_local(name);
+                    }
+                    Ok(ty.clone())
+                },
                 Some(PhpType::Int)
                 | Some(PhpType::Bool)
                 | Some(PhpType::False)
@@ -146,6 +186,8 @@ impl Checker {
                 for (k, v) in pairs {
                     let kt = normalized_array_key_type(k, self.infer_type(k, env)?);
                     let vt = self.infer_type(v, env)?;
+                    self.record_element_value_view(v, &vt, env);
+                    let vt = self.element_storage_type(v, vt);
                     key_ty = Some(match key_ty {
                         Some(current) if current == kt => current,
                         Some(current) => merge_array_key_types(current, kt),
@@ -159,6 +201,11 @@ impl Checker {
                             .unwrap_or(PhpType::Mixed),
                         None => vt,
                     });
+                }
+                // A reference value is stored as a managed cell, so the hash's value layout is
+                // boxed `mixed` even when every alias currently holds the same scalar type.
+                if pairs.iter().any(|(_, value)| literal_value_is_reference(value)) {
+                    val_ty = Some(PhpType::Mixed);
                 }
                 Ok(PhpType::AssocArray {
                     key: Box::new(key_ty.unwrap_or(PhpType::Mixed)),
@@ -184,6 +231,9 @@ impl Checker {
                             self.infer_type(value, env)?
                         }
                         ArrayEntry::Value(value) => self.infer_type(value, env)?,
+                        ArrayEntry::Reference(value) | ArrayEntry::KeyReference(_, value) => {
+                            self.infer_type(value, env)?
+                        }
                     };
                     val_ty = Some(match val_ty {
                         Some(acc) if acc == next => acc,
@@ -192,6 +242,16 @@ impl Checker {
                             .unwrap_or(PhpType::Mixed),
                         None => next,
                     });
+                }
+                // Explicit reference entries force boxed cell storage for the whole hash.
+                if entries.iter().any(|entry| match entry {
+                    ArrayEntry::Keyed(_, value) | ArrayEntry::Value(value) => {
+                        literal_value_is_reference(value)
+                    }
+                    ArrayEntry::Reference(_) | ArrayEntry::KeyReference(_, _) => true,
+                    ArrayEntry::Spread(_) => false,
+                }) {
+                    val_ty = Some(PhpType::Mixed);
                 }
                 Ok(PhpType::AssocArray {
                     key: Box::new(PhpType::Mixed),
@@ -296,7 +356,11 @@ impl Checker {
                                 .unwrap_or_else(|| self.infer_type(inner, env))?;
                             self.spread_source_element_type(source_ty, elem.span, false)?
                         }
-                        _ => self.infer_type(elem, env)?,
+                        _ => {
+                            let ty = self.infer_type(elem, env)?;
+                            self.record_element_value_view(elem, &ty, env);
+                            self.element_storage_type(elem, ty)
+                        }
                     };
                     elem_ty = Some(match elem_ty {
                         None => ty,
@@ -304,6 +368,15 @@ impl Checker {
                         Some(current) => self
                             .merge_array_element_type(&current, &ty)
                             .unwrap_or(PhpType::Mixed),
+                    });
+                }
+                // A reference element is stored as a managed cell in hash-of-Mixed storage,
+                // not as the scalar its alias currently holds, so the literal's own type must
+                // describe that layout for every downstream builtin.
+                if elems.iter().any(literal_value_is_reference) {
+                    return Ok(PhpType::AssocArray {
+                        key: Box::new(PhpType::Int),
+                        value: Box::new(PhpType::Mixed),
                     });
                 }
                 Ok(PhpType::Array(Box::new(elem_ty.unwrap_or(PhpType::Never))))
@@ -391,6 +464,14 @@ impl Checker {
             _ => unreachable!("non-basic expression routed to basic inference"),
         }
     }
+}
+
+/// Returns whether an array-literal value is a direct `&$value` reference element.
+///
+/// The expression alone infers as the aliased scalar type, but the literal stores a managed
+/// reference cell, so callers widen the container to hash-of-`mixed` storage when this is true.
+fn literal_value_is_reference(value: &Expr) -> bool {
+    matches!(value.kind, ExprKind::Reference(_))
 }
 
 /// Formats the diagnostic for `++`/`--` applied to a local elephc cannot update in place.

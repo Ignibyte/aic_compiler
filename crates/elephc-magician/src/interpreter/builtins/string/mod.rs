@@ -9,6 +9,7 @@
 //! - Leaf files register metadata through `eval_builtin!` and own the matching
 //!   eval implementation or delegate to the closest builtin owner for shared code.
 
+mod addcslashes;
 mod addslashes;
 mod base64_decode;
 mod base64_encode;
@@ -20,8 +21,15 @@ mod count_chars;
 mod crc32;
 mod ctype_alnum;
 mod ctype_alpha;
+mod ctype_cntrl;
 mod ctype_digit;
+mod ctype_graph;
+mod ctype_lower;
+mod ctype_print;
+mod ctype_punct;
 mod ctype_space;
+mod ctype_upper;
+mod ctype_xdigit;
 mod explode;
 mod grapheme_strrev;
 mod gzcompress;
@@ -52,6 +60,7 @@ mod iconv_strpos;
 mod iconv_strrpos;
 mod iconv_substr;
 mod implode;
+mod join;
 mod lcfirst;
 mod ltrim;
 mod mb_strwidth;
@@ -173,6 +182,7 @@ mod urldecode;
 mod urlencode;
 mod wordwrap;
 
+pub(in crate::interpreter) use addcslashes::*;
 pub(in crate::interpreter) use addslashes::*;
 pub(in crate::interpreter) use base64_decode::*;
 pub(in crate::interpreter) use base64_encode::*;
@@ -183,9 +193,6 @@ pub(in crate::interpreter) use chunk_split::*;
 pub(in crate::interpreter) use count_chars::*;
 pub(in crate::interpreter) use crc32::*;
 pub(in crate::interpreter) use ctype_alnum::*;
-pub(in crate::interpreter) use ctype_alpha::*;
-pub(in crate::interpreter) use ctype_digit::*;
-pub(in crate::interpreter) use ctype_space::*;
 pub(in crate::interpreter) use explode::*;
 pub(in crate::interpreter) use grapheme_strrev::*;
 pub(in crate::interpreter) use gzcompress::*;
@@ -207,6 +214,7 @@ pub(in crate::interpreter) use htmlentities::*;
 pub(in crate::interpreter) use htmlspecialchars::*;
 pub(in crate::interpreter) use iconv::*;
 pub(in crate::interpreter) use implode::*;
+pub(in crate::interpreter) use join::*;
 pub(in crate::interpreter) use lcfirst::*;
 pub(in crate::interpreter) use ltrim::*;
 pub(in crate::interpreter) use md5::*;

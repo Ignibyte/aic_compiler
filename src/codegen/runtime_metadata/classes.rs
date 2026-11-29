@@ -161,6 +161,7 @@ pub(in crate::codegen) fn seed_runtime_throwable_class_names(module: &Module, na
         "ArgumentCountError",  // _spl_argument_count_error_class_id, including dynamic mbstring calls
         "ValueError",          // _spl_value_error_class_id
         "ArithmeticError",     // _spl_arithmetic_error_class_id
+        "ReflectionException", // _spl_reflection_exception_class_id
         "DivisionByZeroError", // _spl_division_by_zero_error_class_id
         "JsonException",       // _json_exception_class_id
         // `JsonException extends Exception` DIRECTLY, as in reference PHP, so the ancestor
@@ -441,6 +442,12 @@ pub(in crate::codegen) fn class_method_symbols_supported(
     emitted_methods: &HashSet<(String, String, bool)>,
 ) -> bool {
     methods.iter().all(|method_name| {
+        // A slot retired by a widening override is backed by the adapter EIR always lowers
+        // beside its method, so it is supported exactly when the method's own slot is.
+        let method_name = match class_info.narrowed_vtable_slots.get(method_name) {
+            Some(slot) if !is_static => &slot.method,
+            _ => method_name,
+        };
         let impl_class = impl_classes
             .get(method_name)
             .map(String::as_str)

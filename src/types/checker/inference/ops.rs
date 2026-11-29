@@ -46,12 +46,14 @@ impl Checker {
             return Ok(PhpType::Bool);
         }
         let rt = self.infer_type(right, env)?;
-        if let Some(plan) = crate::types::object_operators::binary_plan(op, &lt, &rt) {
+        if let Some(plan) = crate::types::object_operators::binary_plan_with_classes(op, &lt, &rt, &self.classes) {
             return Ok(plan.result_type(op));
         }
         if matches!(op, BinOp::Div | BinOp::Mod)
             && (matches!(lt.codegen_repr(), PhpType::Mixed | PhpType::Union(_))
                 || matches!(rt.codegen_repr(), PhpType::Mixed | PhpType::Union(_)))
+            && supports_dynamic_arithmetic_operand(self, &lt, op)
+            && supports_dynamic_arithmetic_operand(self, &rt, op)
             && self.classes.keys().any(|name| elephc_builtin_contract::lookup_class(name).is_some_and(|class| class.operators.is_some()))
         {
             return Ok(PhpType::Mixed);
@@ -577,12 +579,18 @@ impl Checker {
         let prev_by_ref_return = self.current_by_ref_return;
         self.current_by_ref_return =
             matches!(&expr.kind, ExprKind::Closure { by_ref_return: true, .. });
+        let prev_return_declares_callable = std::mem::replace(
+            &mut self.current_return_declares_callable,
+            matches!(&expr.kind, ExprKind::Closure { return_type: Some(declared), .. }
+                if crate::types::checker::type_expr_declares_callable(declared)),
+        );
         let previous_loop_storage_scope = self.current_loop_storage_scope.clone();
         let loop_storage_scope = crate::types::nested_loop_storage_scope(
             &previous_loop_storage_scope,
             expr.span,
         );
         self.clear_loop_storage_scope(&loop_storage_scope);
+        self.begin_promotable_walk(&loop_storage_scope);
         self.current_loop_storage_scope = loop_storage_scope;
         // The storage this closure's frame ALREADY holds on entry: its by-VALUE captures, each
         // with the type it arrives with, read from the ENCLOSING environment. Deliberately not
@@ -615,8 +623,12 @@ impl Checker {
                 Ok(())
             },
         ));
+        // The enclosing body's walk repeats when this closure denies a view.
+        let closure_scope = self.current_loop_storage_scope.clone();
+        self.end_promotable_walk(&closure_scope);
         self.current_loop_storage_scope = previous_loop_storage_scope;
         self.current_by_ref_return = prev_by_ref_return;
+        self.current_return_declares_callable = prev_return_declares_callable;
         self.closure_depth -= 1;
         body_result?;
         self.resolve_closure_return_type(body, return_type, expr.span, &closure_sig.env)?;
@@ -639,12 +651,12 @@ impl Checker {
         let var_ty = env.get(var).cloned().ok_or_else(|| {
             CompileError::new(expr.span, &format!("Undefined variable: ${}", var))
         })?;
-        if var_ty != PhpType::Callable {
+        if !var_ty.is_callable_like() {
             if matches!(var_ty.codegen_repr(), PhpType::Str | PhpType::Mixed) {
                 // A boxed array read can carry any runtime callable shape.
                 // The callee is only known at runtime, but PHP rejects
                 // unpacking after named arguments while compiling the call.
-                self.require_no_spread_after_named_args(args, &format!("callable ${}", var))?;
+                self.require_valid_unresolved_call_argument_order(args, &format!("callable ${}", var))?;
                 self.record_unresolved_callee_argument_aliases(args);
                 for arg in args {
                     self.infer_descriptor_call_arg_type(arg, env)?;
@@ -704,9 +716,14 @@ impl Checker {
                     .insert(var.to_string(), specialized_sig.clone());
                 self.closure_return_types
                     .insert(var.to_string(), specialized_sig.return_type.clone());
+                // A captured prelude adapter (`$f = setlocale(...)`) keeps its contract types
+                // under the calling file's `strict_types`, exactly like a direct call.
+                let strict_sig =
+                    self.first_class_prelude_strict_adapter_signature(&target, &specialized_sig);
+                let validation_sig = strict_sig.as_ref().unwrap_or(&specialized_sig);
                 if descriptor_args {
                     return self.check_known_callable_call_allowing_by_ref_spread(
-                        &specialized_sig,
+                        validation_sig,
                         args,
                         expr.span,
                         env,
@@ -714,7 +731,7 @@ impl Checker {
                     );
                 }
                 return self.check_known_callable_call(
-                    &specialized_sig,
+                    validation_sig,
                     args,
                     expr.span,
                     env,
@@ -750,7 +767,7 @@ impl Checker {
         }
         // No signature is known for this callable, so the planner never runs;
         // still apply PHP's syntactic unpack-after-named rule.
-        self.require_no_spread_after_named_args(args, &format!("callable ${}", var))?;
+        self.require_valid_unresolved_call_argument_order(args, &format!("callable ${}", var))?;
         self.record_unresolved_callee_argument_aliases(args);
         for arg in args {
             self.infer_descriptor_call_arg_type(arg, env)?;
@@ -843,7 +860,7 @@ impl Checker {
                 ExprKind::Variable(var_name) => format!("callable ${}", var_name),
                 _ => "callable expression".to_string(),
             };
-            self.require_no_spread_after_named_args(args, &callee_desc)?;
+            self.require_valid_unresolved_call_argument_order(args, &callee_desc)?;
             self.record_unresolved_callee_argument_aliases(args);
             for arg in args {
                 self.infer_descriptor_call_arg_type(arg, env)?;
@@ -880,7 +897,7 @@ impl Checker {
         }
         let nullable_callable =
             Self::is_nullable_callable_from_nullsafe_chain(callee, &callee_ty);
-        if callee_ty != PhpType::Callable && !nullable_callable {
+        if !callee_ty.is_callable_like() && !nullable_callable {
             return Err(CompileError::new(
                 expr.span,
                 &format!(
@@ -915,9 +932,12 @@ impl Checker {
                             .insert(var_name.clone(), specialized_sig.clone());
                         self.closure_return_types
                             .insert(var_name.clone(), specialized_sig.return_type.clone());
+                        let strict_sig = self
+                            .first_class_prelude_strict_adapter_signature(&target, &specialized_sig);
+                        let validation_sig = strict_sig.as_ref().unwrap_or(&specialized_sig);
                         let ret_ty = if descriptor_args {
                             self.check_known_callable_call_allowing_by_ref_spread(
-                                &specialized_sig,
+                                validation_sig,
                                 args,
                                 expr.span,
                                 env,
@@ -925,7 +945,7 @@ impl Checker {
                             )?
                         } else {
                             self.check_known_callable_call(
-                                &specialized_sig,
+                                validation_sig,
                                 args,
                                 expr.span,
                                 env,
@@ -978,6 +998,8 @@ impl Checker {
                 } else {
                     self.specialize_first_class_callable_target(target, args, expr.span, env)?
                 };
+                let strict_sig = self.first_class_prelude_strict_adapter_signature(target, &sig);
+                let sig = strict_sig.unwrap_or(sig);
                 let ret_ty = if descriptor_dispatch {
                     self.check_known_callable_call_allowing_by_ref_spread(
                         &sig,
@@ -1022,6 +1044,7 @@ impl Checker {
         }
         // Everything below this point failed to produce a signature: the return type may still be
         // recoverable from a recorded closure shape, but the PARAMETER binding modes are not.
+        self.require_valid_unresolved_call_argument_order(args, "callable expression")?;
         self.record_unresolved_callee_argument_aliases(args);
         for arg in args {
             self.infer_descriptor_call_arg_type(arg, env)?;
@@ -1058,6 +1081,7 @@ impl Checker {
         args: &[Expr],
         env: &TypeEnv,
     ) -> Result<PhpType, CompileError> {
+        self.require_valid_unresolved_call_argument_order(args, "callable array")?;
         self.record_unresolved_callee_argument_aliases(args);
         for arg in args {
             self.infer_descriptor_call_arg_type(arg, env)?;
@@ -1413,7 +1437,7 @@ impl Checker {
 
         // The RHS must be a callable.
         let callable_ty = self.infer_type(callable, env)?;
-        if callable_ty != PhpType::Callable {
+        if !callable_ty.is_callable_like() {
             return Err(CompileError::new(
                 expr.span,
                 &format!(
@@ -1614,7 +1638,7 @@ impl Checker {
         let PhpType::Union(members) = callee_ty else {
             return false;
         };
-        members.iter().any(|member| *member == PhpType::Callable)
+        members.iter().any(PhpType::is_callable_like)
             && members.iter().any(|member| *member == PhpType::Void)
             && expr_contains_nullsafe_member(callee)
     }
@@ -1707,6 +1731,18 @@ fn is_arithmetic_operand_type(checker: &Checker, ty: &PhpType) -> bool {
     is_numeric_operand_type(checker, ty) || matches!(ty, PhpType::Str)
 }
 
+/// Keeps boxed division/modulo dispatch for numeric scalars and internal operator objects.
+fn supports_dynamic_arithmetic_operand(checker: &Checker, ty: &PhpType, op: &BinOp) -> bool {
+    match ty {
+        PhpType::Union(members) => members.iter().all(|member| supports_dynamic_arithmetic_operand(checker, member, op)),
+        PhpType::Void => true,
+        PhpType::Object(_) => crate::types::object_operators::binary_plan_with_classes(
+            op, ty, &PhpType::Mixed, &checker.classes,
+        ).is_some(),
+        _ => is_arithmetic_operand_type(checker, ty),
+    }
+}
+
 /// PHP's `is_numeric_string` classification of a string literal used in arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum NumericStringClass {
@@ -1763,6 +1799,9 @@ fn is_integer_operand_type(checker: &Checker, ty: &PhpType) -> bool {
         // here rather than admitted there, where it would widen ordering too.
         || ty.is_int_float_union()
         || checker.is_union_with_mixed_int_dispatch(ty)
+        || crate::types::object_operators::supports_cast_with_classes(ty,
+            elephc_builtin_contract::ObjectCast::Int, &checker.classes)
+        || matches!(ty, PhpType::Union(members) if members.iter().all(|member| is_integer_operand_type(checker, member)))
 }
 
 /// Returns `true` if `ty` uses mixed numeric dispatch — i.e., the result type

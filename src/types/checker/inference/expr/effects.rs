@@ -36,8 +36,16 @@ use super::null_coalesce::{
 ///
 /// A `string` stays `mixed`: `"9"++` is `int(10)`, `"a"++` is `"b"` and `""++` is `"1"`, so the
 /// result genuinely spans three types and none of them is knowable here.
-/// A fixed tagged reference stays Int on normal continuation; overflow exits with a diagnostic.
-fn incremented_local_type(current: Option<&PhpType>, fixed_tagged_reference: bool) -> Option<PhpType> {
+/// A fixed tagged reference remains Int on normal continuation; overflow exits.
+fn incremented_local_type(checker: &Checker, current: Option<&PhpType>, fixed_tagged_reference: bool) -> Option<PhpType> {
+    if let Some(ty) = current {
+        if let Some(plan) = crate::types::object_operators::binary_plan_with_classes(
+            &BinOp::Add, ty, &PhpType::Int, &checker.classes,
+        ) {
+            let result = plan.result_type(&BinOp::Add);
+            if result.is_int_float_union() { return Some(result); }
+        }
+    }
     match current {
         Some(PhpType::Int) if fixed_tagged_reference => Some(PhpType::Int),
         Some(PhpType::Int) => Some(PhpType::Union(vec![PhpType::Int, PhpType::Float])),
@@ -131,7 +139,7 @@ impl Checker {
                 let old_ty = env.get(name).cloned();
                 let fixed_tagged_reference = self.has_fixed_tagged_reference_storage(name, env);
                 let result_ty = self.infer_type(expr, env)?;
-                if let Some(updated) = incremented_local_type(old_ty.as_ref(), fixed_tagged_reference) {
+                if let Some(updated) = incremented_local_type(self, old_ty.as_ref(), fixed_tagged_reference) {
                     self.record_local_storage_effect(name, &updated);
                     env.insert(name.clone(), updated);
                 }
@@ -143,7 +151,7 @@ impl Checker {
                 let result_ty = self.infer_type(expr, env)?;
                 // Same retype as the pre-form: only the RESULT differs, and it was already
                 // computed above against the type the local held before the update.
-                if let Some(updated) = incremented_local_type(old_ty.as_ref(), fixed_tagged_reference) {
+                if let Some(updated) = incremented_local_type(self, old_ty.as_ref(), fixed_tagged_reference) {
                     self.record_local_storage_effect(name, &updated);
                     env.insert(name.clone(), updated);
                 }
@@ -293,6 +301,8 @@ impl Checker {
             ExprKind::FunctionCall { name, args } => {
                 let expanded_args = crate::types::call_args::expand_static_assoc_spread_args(args);
                 let builtin_name = name.trim_start_matches('\\');
+                let preg_extended = php_symbol_key(builtin_name) == "preg_match"
+                    && crate::builtins::preg_match_uses_extended_capture(args);
                 // `isset`/`unset` are lazy language constructs: an operand may be
                 // an undeclared property routed to `__isset`/`__unset`, which must
                 // not be inferred as a bare property access here. The call's own
@@ -333,6 +343,9 @@ impl Checker {
                     } else {
                         crate::types::signatures::builtin_call_sig(builtin_name)
                     };
+                    let user_sig = self
+                        .canonical_function_name_folded(builtin_name)
+                        .and_then(|name| self.functions.get(&name).cloned());
                     for (idx, arg) in expanded_args.iter().enumerate() {
                         let param_idx = match &arg.kind {
                             ExprKind::NamedArg { name, .. } => contextual_sig
@@ -342,12 +355,34 @@ impl Checker {
                                         param.trim_start_matches('$') == name.trim_start_matches('$')
                                     })
                                 })
+                                .or_else(|| {
+                                    user_sig.as_ref().and_then(|sig| {
+                                        sig.params.iter().position(|(param, _)| {
+                                            param.trim_start_matches('$') == name.trim_start_matches('$')
+                                        })
+                                    })
+                                })
                                 .unwrap_or(idx),
                             _ => idx,
                         };
                         if contextual_callbacks.contains(&param_idx) {
                             self.infer_contextual_callback_effects(arg, env)?;
                             continue;
+                        }
+                        // A by-reference user parameter creates the variable it receives. The
+                        // call checker records the fresh output; the eager effect pass must not
+                        // report the argument as an undefined read first.
+                        if user_sig
+                            .as_ref()
+                            .is_some_and(|sig| {
+                                sig.ref_params.get(param_idx).copied().unwrap_or(false)
+                            })
+                        {
+                            if let Some(name) = output_variable(arg) {
+                                if env.get(name.as_str()).is_none() {
+                                    continue;
+                                }
+                            }
                         }
                         if crate::builtins::mbstring::is_capture_output_argument(builtin_name, arg, idx) {
                             // Forming the output reference requires dynamic storage before later
@@ -358,7 +393,7 @@ impl Checker {
                             }
                             continue;
                         }
-                        if preg_output_type(builtin_name, arg, idx).is_some()
+                        if preg_output_type(builtin_name, arg, idx, preg_extended).is_some()
                             || pcntl_output_type(builtin_name, arg, idx).is_some()
                             || xml_struct_output_type(builtin_name, arg, idx).is_some()
                             || (builtin_name.eq_ignore_ascii_case("openssl_encrypt")
@@ -368,7 +403,7 @@ impl Checker {
                         }
                         if is_empty {
                             let probe = null_probe::begin_null_probe_root(self, arg, env);
-                            let effects = self.infer_type_with_assignment_effects(arg, env);
+                            let effects = self.infer_null_probe_operand_with_effects(arg, env);
                             null_probe::end_null_probe_root(probe, env);
                             effects?;
                             continue;
@@ -392,7 +427,7 @@ impl Checker {
                 // narrowing survives: no call can reassign it.
                 self.purge_property_narrowings_after_call(env);
                 for (idx, arg) in expanded_args.iter().enumerate() {
-                    if let Some(output_ty) = preg_output_type(builtin_name, arg, idx) {
+                    if let Some(output_ty) = preg_output_type(builtin_name, arg, idx, preg_extended) {
                         if let Some(name) = output_variable(arg) {
                             self.record_local_storage_effect(name, &output_ty);
                             self.definitely_bound_locals.insert(name.clone());
@@ -847,8 +882,12 @@ fn output_variable(arg: &Expr) -> Option<&String> {
 }
 
 /// Identifies regex output parameters independently of named-argument source order.
-fn preg_output_type(builtin: &str, arg: &Expr, index: usize) -> Option<PhpType> {
+///
+/// `extended` is `uses_extended_capture()` for the whole call: a `preg_match()` that
+/// passes `$flags` or `$offset` fills `$matches` with boxed Mixed cells.
+fn preg_output_type(builtin: &str, arg: &Expr, index: usize, extended: bool) -> Option<PhpType> {
     let element = match php_symbol_key(builtin).as_str() {
+        "preg_match" if extended => PhpType::Mixed,
         "preg_match" => PhpType::Str,
         "preg_match_all" => PhpType::Mixed,
         _ => return None,

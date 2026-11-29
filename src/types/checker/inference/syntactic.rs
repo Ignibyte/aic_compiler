@@ -313,6 +313,8 @@ fn is_empty_indexed_array_literal(expr: &Expr) -> bool {
 /// and `new` expressions. Returns a conservative type for unrecognized constructs.
 pub fn infer_expr_type_syntactic(expr: &Expr) -> PhpType {
     match &expr.kind {
+        // A reference element carries the storage type of the place it aliases.
+        ExprKind::Reference(inner) => infer_expr_type_syntactic(inner),
         ExprKind::StringLiteral(_) => PhpType::Str,
         ExprKind::IntLiteral(_) => PhpType::Int,
         ExprKind::FloatLiteral(_) => PhpType::Float,
@@ -483,7 +485,8 @@ pub fn infer_expr_type_syntactic(expr: &Expr) -> PhpType {
                         };
                         assoc_spread_entry_types_syntactic(inner).1
                     }
-                    ArrayEntry::Keyed(_, value) | ArrayEntry::Value(value) => {
+                    ArrayEntry::Keyed(_, value) | ArrayEntry::Value(value)
+                    | ArrayEntry::Reference(value) | ArrayEntry::KeyReference(_, value) => {
                         infer_expr_type_syntactic(value)
                     }
                 };
@@ -583,7 +586,26 @@ pub fn infer_expr_type_syntactic(expr: &Expr) -> PhpType {
         // `!` always yields a bool, as the checker and `lower_not` type it; the `int` default
         // made a merge of `!$flag` with an int collapse into an int slot.
         ExprKind::Not(_) => PhpType::Bool,
+        // A catalogued predefined constant has a known scalar type. Without this arm a string
+        // constant such as `DATE_ATOM` in an untyped property default typed its slot `int`,
+        // and the property initializer could not store the string.
+        ExprKind::ConstRef(name) => predefined_scalar_constant_type(name.as_str()).unwrap_or(PhpType::Int),
         _ => PhpType::Int,
+    }
+}
+
+/// Returns the scalar type of a predefined constant from the shared catalog, if it has one.
+fn predefined_scalar_constant_type(name: &str) -> Option<PhpType> {
+    let constant = elephc_builtin_contract::lookup_constant(name)?;
+    if !crate::types::predefined_constants::is_registered_constant(name) {
+        return None;
+    }
+    match constant.value.php_type() {
+        elephc_builtin_contract::ConstType::Int => Some(PhpType::Int),
+        elephc_builtin_contract::ConstType::Float => Some(PhpType::Float),
+        elephc_builtin_contract::ConstType::Str => Some(PhpType::Str),
+        elephc_builtin_contract::ConstType::Bool => Some(PhpType::Bool),
+        elephc_builtin_contract::ConstType::Null => None,
     }
 }
 

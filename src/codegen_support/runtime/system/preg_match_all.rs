@@ -10,11 +10,6 @@
 
 use crate::codegen_support::{emit::Emitter, platform::Arch};
 
-use super::preg_error::{
-    emit_branch_unless_bad_utf8, emit_set_preg_last_error, PREG_BAD_UTF8_ERROR,
-    PREG_INTERNAL_ERROR, PREG_NO_ERROR,
-};
-
 /// Every supported target preserves the original subject and absolute capture offsets.
 #[test]
 fn preg_match_all_review_runtime_context_on_all_targets() {
@@ -23,7 +18,7 @@ fn preg_match_all_review_runtime_context_on_all_targets() {
         let mut emitter = Emitter::new(target);
         emit_preg_match_all(&mut emitter);
         let runtime = emitter.output();
-        assert_eq!(runtime.matches("elephc_pcre2_v1_exec").count(), 2, "{name}");
+        assert_eq!(runtime.matches("__rt_preg_exec").count(), 2, "{name}");
         let (range_flag, absolute_capture) = match target.arch {
             Arch::AArch64 => ("orr x4, x4, #128", "mov x9, x15"),
             Arch::X86_64 => ("or r8d, 128", "mov r9, r11"),
@@ -56,7 +51,7 @@ pub(super) fn emit_global_iteration_flags(emitter: &mut Emitter, match_count_off
 
 /// __rt_preg_match_all: count all non-overlapping matches of regex in subject.
 /// Input:  x1=pattern ptr, x2=pattern len, x3=subject ptr, x4=subject len
-/// Output: x0=match count, or -1 for a rejected pattern or a malformed `/u` subject
+/// Output: x0=match count
 pub(crate) fn emit_preg_match_all(emitter: &mut Emitter) {
     if emitter.target.arch == Arch::X86_64 {
         emit_preg_match_all_linux_x86_64(emitter);
@@ -87,7 +82,6 @@ pub(crate) fn emit_preg_match_all(emitter: &mut Emitter) {
     emitter.instruction(&format!("sub sp, sp, #{}", stack_size));               // allocate preg_match_all stack frame
     emitter.instruction(&format!("stp x29, x30, [sp, #{}]", save_off));         // save frame pointer and return address
     emitter.instruction(&format!("add x29, sp, #{}", save_off));                // set new frame pointer
-    emit_set_preg_last_error(emitter, PREG_NO_ERROR);
 
     // -- save inputs --
     emitter.instruction(&format!("str x1, [sp, #{}]", pattern_ptr_off));        // save pattern ptr
@@ -97,7 +91,7 @@ pub(crate) fn emit_preg_match_all(emitter: &mut Emitter) {
 
     // -- strip delimiters --
     emitter.instruction("bl __rt_preg_strip");                                  // → x1, x2, x3=flags
-    emitter.instruction("tbnz x3, #30, __rt_preg_match_all_fail");              // the removed /e modifier is invalid in PHP 8
+    emitter.instruction("tbnz x3, #30, __rt_preg_match_all_fail");              // PHP rejects this pattern before compiling it
     emitter.instruction(&format!("str x3, [sp, #{}]", flags_off));              // save flags
 
     // -- materialize the PCRE pattern as a C string --
@@ -140,8 +134,8 @@ pub(crate) fn emit_preg_match_all(emitter: &mut Emitter) {
     emitter.instruction(&format!("ldr x9, [sp, #{}]", subject_len_off));        // load the complete C-string subject length
     emitter.instruction("str x9, [x3, #8]");                                    // publish the input range end
     emit_global_iteration_flags(emitter, match_count_off);
-    emitter.bl_c("elephc_pcre2_v1_exec");                                       // execute without exposing PCRE2-owned layouts
-    emitter.instruction("cbnz x0, __rt_preg_match_all_miss");                   // no more matches, or a rejected subject
+    super::preg_error_state::emit_exec_call(emitter);                           // execute without exposing PCRE2-owned layouts
+    emitter.instruction("cbnz x0, __rt_preg_match_all_done");                   // no more matches
 
     // -- found a match, increment count --
     emitter.instruction(&format!("ldr x9, [sp, #{}]", match_count_off));        // load count
@@ -151,17 +145,6 @@ pub(crate) fn emit_preg_match_all(emitter: &mut Emitter) {
     // PCRE2 derives continuation offsets/options from its retained match data.
     emitter.instruction("b __rt_preg_match_all_loop");                          // continue
 
-    // -- only the first probe sees the whole subject, so only it reports malformed UTF-8 --
-    emitter.label("__rt_preg_match_all_miss");
-    emit_branch_unless_bad_utf8(emitter, flags_off, "__rt_preg_match_all_done");
-    emitter.instruction(&format!("ldr x9, [sp, #{}]", match_count_off));        // load the completed match count
-    emitter.instruction("cbnz x9, __rt_preg_match_all_done");                   // a later probe keeps its no-further-match reading
-    emitter.instruction(&format!("ldr x0, [sp, #{}]", handle_off));             // reload compiled opaque handle
-    emitter.bl_c("elephc_pcre2_v1_free");                                       // release compiled regex resources
-    emit_set_preg_last_error(emitter, PREG_BAD_UTF8_ERROR);
-    emitter.instruction("mov x0, #-1");                                         // malformed UTF-8 subject: PHP false
-    emitter.instruction("b __rt_preg_match_all_ret");                           // return the sentinel
-
     emitter.label("__rt_preg_match_all_done");
     emitter.instruction(&format!("ldr x0, [sp, #{}]", handle_off));             // reload compiled opaque handle
     emitter.bl_c("elephc_pcre2_v1_free");                                       // release compiled regex resources
@@ -169,7 +152,6 @@ pub(crate) fn emit_preg_match_all(emitter: &mut Emitter) {
     emitter.instruction("b __rt_preg_match_all_ret");                           // return
 
     emitter.label("__rt_preg_match_all_fail");
-    emit_set_preg_last_error(emitter, PREG_INTERNAL_ERROR);
     emitter.instruction("mov x0, #-1");                                         // failure sentinel: PHP false
 
     emitter.label("__rt_preg_match_all_ret");
@@ -203,14 +185,13 @@ fn emit_preg_match_all_linux_x86_64(emitter: &mut Emitter) {
     emitter.instruction("push rbp");                                            // preserve the caller frame pointer before reserving regex-counting scratch storage
     emitter.instruction("mov rbp, rsp");                                        // establish a stable frame base for the regex object, regmatch buffer, and loop spill slots
     emitter.instruction(&format!("sub rsp, {}", stack_size));                   // reserve aligned local storage for the opaque handle, pair, and match count
-    emit_set_preg_last_error(emitter, PREG_NO_ERROR);
     emitter.instruction(&format!("mov QWORD PTR [rsp + {}], rdx", subject_ptr_off)); // preserve the elephc subject pointer across delimiter stripping and regex compilation helper calls
     emitter.instruction(&format!("mov QWORD PTR [rsp + {}], rcx", subject_len_off)); // preserve the elephc subject length across delimiter stripping and regex compilation helper calls
     emitter.instruction("mov rax, rdi");                                        // move the elephc pattern pointer into the delimiter-strip helper input register
     emitter.instruction("mov rdx, rsi");                                        // move the elephc pattern length into the delimiter-strip helper input register
-    emitter.instruction("call __rt_preg_strip");                                // strip slash delimiters and gather supported regex flags from the pattern literal
-    emitter.instruction("bt rcx, 30");                                          // did the pattern use the removed /e modifier?
-    emitter.instruction("jc __rt_preg_match_all_fail_linux_x86_64");            // PHP 8 rejects /e as an unknown modifier
+    emitter.instruction("call __rt_preg_strip");                                // strip delimiters and gather supported regex flags from the pattern literal
+    emitter.instruction("bt rcx, 30");                                          // did delimiter parsing reject the pattern?
+    emitter.instruction("jc __rt_preg_match_all_fail_linux_x86_64");            // PHP rejects this pattern before compiling it
     emitter.instruction(&format!("mov QWORD PTR [rsp + {}], rcx", flags_off));  // preserve the delimiter-strip helper flags for the later regcomp() call
     emitter.instruction("call __rt_pcre_to_posix");                             // materialize PCRE pattern as a null-terminated C string
     emitter.instruction(&format!("mov QWORD PTR [rsp + {}], rax", pattern_cstr_off)); // preserve the null-terminated PCRE pattern C string across compilation and loop setup
@@ -252,25 +233,14 @@ fn emit_preg_match_all_linux_x86_64(emitter: &mut Emitter) {
     );
     emitter.instruction("mov QWORD PTR [rcx + 8], r9");                         // publish the input range end
     emit_global_iteration_flags(emitter, match_count_off);
-    emitter.bl_c("elephc_pcre2_v1_exec");                                       // execute without exposing PCRE2-owned layouts
+    super::preg_error_state::emit_exec_call(emitter);                           // execute without exposing PCRE2-owned layouts
     emitter.instruction("test eax, eax");                                       // did regexec() find another match at or after the current cursor?
-    emitter.instruction("jnz __rt_preg_match_all_miss_linux_x86_64");           // stop counting when regexec() reports no further matches
+    emitter.instruction("jnz __rt_preg_match_all_done_linux_x86_64");           // stop counting when regexec() reports no further matches
     emitter.instruction(&format!("mov r9, QWORD PTR [rsp + {}]", match_count_off)); // reload the running non-overlapping match count before incrementing it
     emitter.instruction("add r9, 1");                                           // count the newly discovered regex match
     emitter.instruction(&format!("mov QWORD PTR [rsp + {}], r9", match_count_off)); // preserve the updated match count for the next loop iteration
     // PCRE2 derives continuation offsets/options from its retained match data.
     emitter.instruction("jmp __rt_preg_match_all_loop_linux_x86_64");           // continue counting the remaining non-overlapping regex matches
-
-    // -- only the first probe sees the whole subject, so only it reports malformed UTF-8 --
-    emitter.label("__rt_preg_match_all_miss_linux_x86_64");
-    emit_branch_unless_bad_utf8(emitter, flags_off, "__rt_preg_match_all_done_linux_x86_64");
-    emitter.instruction(&format!("cmp QWORD PTR [rsp + {}], 0", match_count_off)); // has an earlier probe already matched?
-    emitter.instruction("jne __rt_preg_match_all_done_linux_x86_64");           // a later probe keeps its no-further-match reading
-    emitter.instruction(&format!("mov rdi, QWORD PTR [rsp + {}]", handle_off)); // reload compiled opaque handle
-    emitter.bl_c("elephc_pcre2_v1_free");                                       // release compiled regex resources
-    emit_set_preg_last_error(emitter, PREG_BAD_UTF8_ERROR);
-    emitter.instruction("mov rax, -1");                                         // malformed UTF-8 subject: PHP false
-    emitter.instruction("jmp __rt_preg_match_all_ret_linux_x86_64");            // return the sentinel
 
     emitter.label("__rt_preg_match_all_done_linux_x86_64");
     emitter.instruction(&format!("mov rdi, QWORD PTR [rsp + {}]", handle_off)); // reload compiled opaque handle
@@ -279,7 +249,6 @@ fn emit_preg_match_all_linux_x86_64(emitter: &mut Emitter) {
     emitter.instruction("jmp __rt_preg_match_all_ret_linux_x86_64");            // share the common epilogue after the successful match-count path
 
     emitter.label("__rt_preg_match_all_fail_linux_x86_64");
-    emit_set_preg_last_error(emitter, PREG_INTERNAL_ERROR);
     emitter.instruction("mov rax, -1");                                         // failure sentinel: PHP false
 
     emitter.label("__rt_preg_match_all_ret_linux_x86_64");

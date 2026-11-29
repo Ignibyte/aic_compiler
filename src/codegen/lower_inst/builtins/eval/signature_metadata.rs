@@ -51,6 +51,7 @@ pub(super) fn eval_native_function_ref_param_supported(ty: &PhpType) -> bool {
             | PhpType::Mixed
             | PhpType::Object(_)
             | PhpType::Str
+            | PhpType::TaggedScalar
     )
 }
 
@@ -238,7 +239,7 @@ pub(super) fn eval_native_php_type_spec(php_type: &PhpType, allow_return_atoms: 
         PhpType::Iterable => Some("iterable".to_string()),
         PhpType::Mixed => Some("mixed".to_string()),
         PhpType::Array(_) | PhpType::AssocArray { .. } => Some("array".to_string()),
-        PhpType::Callable => Some("callable".to_string()),
+        PhpType::Callable | PhpType::DeclaredCallable => Some("callable".to_string()),
         PhpType::Object(name) if name.is_empty() => Some("object".to_string()),
         PhpType::Object(name) => Some(name.clone()),
         PhpType::Union(members) => eval_native_php_type_member_specs(members),
@@ -326,6 +327,15 @@ pub(super) fn eval_native_signature_shape(sig: &FunctionSig) -> EvalNativeSignat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nullable integer reference parameters use the supported two-word tagged-scalar bridge.
+    #[test]
+    fn nullable_integer_reference_parameters_can_bridge_with_eval() {
+        assert!(eval_native_function_ref_param_supported(&PhpType::Union(vec![
+            PhpType::Int,
+            PhpType::Void,
+        ])));
+    }
 
     /// Builds a signature whose hidden slots mirror what `crate::func_args` appends.
     ///

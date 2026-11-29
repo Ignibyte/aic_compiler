@@ -7,9 +7,8 @@
 //!
 //! Key details:
 //! - No `check` hook is needed: `preg_last_error` takes no arguments and always
-//!   returns `Int`. The registry common path enforces arity.
-//! - It reads `_preg_last_error`, which every `preg_*` runtime helper resets on entry.
-
+//!   returns `Int`. The value is the `_preg_last_error` runtime slot every `preg_*`
+//!   call clears and the regex runtime sets on failure.
 
 builtin! {
     contract: "preg_last_error",

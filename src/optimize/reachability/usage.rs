@@ -35,6 +35,9 @@ pub struct Usage {
     pub(crate) instantiated_classes: HashSet<String>,
     pub(crate) instantiated_subclass_roots: HashSet<String>,
     pub(crate) required_libraries: HashSet<String>,
+    /// Libraries whose bridge runtime a builtin call reaches; a subset of
+    /// `required_libraries` that excludes identity-only requirements.
+    pub(crate) runtime_bridge_libraries: HashSet<String>,
     pub(crate) global_aliases: HashSet<String>,
     pub(crate) dynamic_global_alias: bool,
     pub(crate) variable_methods: HashMap<String, HashSet<(String, bool)>>,
@@ -71,6 +74,7 @@ impl Usage {
         self.instantiated_subclass_roots
             .extend(other.instantiated_subclass_roots);
         self.required_libraries.extend(other.required_libraries);
+        self.runtime_bridge_libraries.extend(other.runtime_bridge_libraries);
         self.global_aliases.extend(other.global_aliases);
         self.dynamic_global_alias |= other.dynamic_global_alias;
         self.fragment_classes.extend(other.fragment_classes);
@@ -136,6 +140,7 @@ pub(super) fn scan_function(stmt: &Stmt, call_signatures: &CallSignatureIndex) -
     };
     scanner.scan_attributes(&stmt.attributes);
     if let StmtKind::FunctionDecl {
+        name,
         params,
         param_attributes,
         variadic_type,
@@ -144,6 +149,7 @@ pub(super) fn scan_function(stmt: &Stmt, call_signatures: &CallSignatureIndex) -
         ..
     } = &stmt.kind
     {
+        scanner.current_function = Some(name.clone());
         scanner.scan_parameter_attributes(param_attributes);
         scanner.scan_params(params, variadic_type.as_ref(), return_type.as_ref());
         scanner.scan_nested(body, false);
@@ -259,6 +265,7 @@ struct Scanner<'a> {
     invalidated_variables: HashSet<String>,
     current_class: Option<String>,
     current_method: Option<String>,
+    current_function: Option<String>,
     parent_class: Option<String>,
     call_signatures: Option<&'a CallSignatureIndex>,
     /// True while scanning the parsed source of a literal `eval`, where an `include` is a
@@ -616,9 +623,11 @@ impl Scanner<'_> {
                     self.record_callable(name);
                 }
                 // Parameter attributes name classes like `scan_function` records them inline.
+                let prior_function = self.current_function.replace(name.clone());
                 self.scan_parameter_attributes(param_attributes);
                 self.scan_params(params, variadic_type.as_ref(), return_type.as_ref());
                 self.scan_nested(body, true);
+                self.current_function = prior_function;
             }
             StmtKind::ClassDecl { name, methods, .. }
             | StmtKind::EnumDecl { name, methods, .. }
@@ -655,6 +664,7 @@ impl Scanner<'_> {
                 self.widen_dynamic_hazards();
             }
             StmtKind::Return(None) | StmtKind::Break(_) | StmtKind::Continue(_)
+            | StmtKind::Goto(_) | StmtKind::GotoLabel(_)
             | StmtKind::NamespaceDecl { .. } | StmtKind::UseDecl { .. }
             | StmtKind::FunctionVariantGroup { .. } | StmtKind::FunctionVariantMark { .. }
             | StmtKind::IncludeOnceMark { .. }

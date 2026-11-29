@@ -43,7 +43,10 @@ pub(super) fn lower_direct_call(ctx: &mut FunctionContext<'_>, inst: &Instructio
     // bool coercion folds `0`/`""`/`[]` into `false`; php throws the argument `TypeError`
     // naming what was given. The guards run in source order, before materialization.
     for (index, (param, operand)) in callee.params.iter().zip(&inst.operands).enumerate() {
-        if let Some(boundary) = param.php_type.mixed_boundary() {
+        // Array shapes only: a class or `object` parameter is upstream's runtime object guard.
+        if let Some(boundary) = param.php_type.mixed_boundary()
+            .filter(|boundary| !boundary.any_object && boundary.classes.is_empty())
+        {
             if !param.by_ref && ctx.value_php_type(*operand)? == PhpType::Mixed {
                 let base_name = function_name.split('<').next().unwrap_or(&function_name);
                 super::mixed_boundary_guard::emit_mixed_boundary_guard(
@@ -91,6 +94,7 @@ pub(super) fn lower_direct_call(ctx: &mut FunctionContext<'_>, inst: &Instructio
     )?;
     let caller_stack_pad_bytes = direct_call_stack_pad_bytes(ctx, call_args.overflow_bytes);
     abi::emit_reserve_temporary_stack(ctx.emitter, caller_stack_pad_bytes);
+    super::reference_argument_handoff::activate(ctx, &inst.operands, &ref_params)?;
     abi::emit_call_label(ctx.emitter, &function_symbol(&function_name));
     abi::emit_release_temporary_stack(ctx.emitter, caller_stack_pad_bytes);
     abi::emit_release_temporary_stack(ctx.emitter, call_args.overflow_bytes);
@@ -112,7 +116,7 @@ pub(super) fn lower_direct_call(ctx: &mut FunctionContext<'_>, inst: &Instructio
     // User callees own their Mixed parameter shadows, including an aliased resource return.
     emit_call_arg_temp_cleanups(ctx, &call_args, None)?;
     emit_borrowed_stack_mixed_arg_release(ctx, &call_args);
-    emit_ref_arg_writebacks(ctx, &call_args)
+    emit_ref_arg_writebacks_guarding_result(ctx, &call_args, inst.result, callee_by_ref_return)
 }
 
 /// Loads SSA operands into ABI argument registers and caller-stack slots for a direct call.
@@ -398,6 +402,21 @@ pub(super) fn materialize_called_class_id(
                 0,
             );
         }
+        CalledClassIdArg::Object(value) => {
+            let source_ty = ctx.load_value_to_reg(*value, abi::int_result_reg(ctx.emitter))?;
+            if !matches!(source_ty.codegen_repr(), PhpType::Object(_)) {
+                return Err(CodegenIrError::invalid_module(format!(
+                    "object receiver has PHP type {:?} for forwarded called-class id",
+                    source_ty
+                )));
+            }
+            abi::emit_load_from_address(
+                ctx.emitter,
+                abi::int_result_reg(ctx.emitter),
+                abi::int_result_reg(ctx.emitter),
+                0,
+            );
+        }
     }
     Ok(())
 }
@@ -527,7 +546,9 @@ pub(super) fn emit_literal_declared_parameter_guards(
     callable_name: &str,
 ) -> Result<()> {
     for (index, ((name, declared), value)) in parameters.iter().zip(operands).enumerate() {
-        if let Some(boundary) = declared.mixed_boundary() {
+        if let Some(boundary) = declared.mixed_boundary()
+            .filter(|boundary| !boundary.any_object && boundary.classes.is_empty())
+        {
             if ctx.value_php_type(*value)? == PhpType::Mixed {
                 let prefix = format!(
                     "{callable_name}(): Argument #{} (${name}) must be of type {}, ",

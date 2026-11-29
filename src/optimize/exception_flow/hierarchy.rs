@@ -405,7 +405,7 @@ impl ExceptionHierarchy {
 /// declared property list never mentions, so a class with either is refused outright.
 fn class_info_owns_only_scalar_storage(info: &ClassInfo) -> bool {
     !info.has_property_hash_storage()
-        && info.owned_reference_properties.is_empty()
+        && info.owned_reference_property_slots.is_empty()
         && info
             .properties
             .iter()
@@ -430,7 +430,7 @@ fn php_type_is_non_destructible(php_type: &PhpType) -> bool {
         | PhpType::TaggedScalar => true,
         PhpType::Union(members) => members.iter().all(php_type_is_non_destructible),
         PhpType::Object(_)
-        | PhpType::Mixed
+        | PhpType::Mixed | PhpType::DeclaredCallable
         | PhpType::Iterable
         | PhpType::Callable
         | PhpType::Array(_)

@@ -20,6 +20,7 @@ mod convert;
 mod requirements;
 mod array;
 pub(crate) use array::array_merge::takes_indexed_fast_path as array_merge_takes_indexed_fast_path;
+pub(crate) use array::array_merge::returns_boxed_array as array_merge_returns_boxed_array;
 mod callables;
 mod curl;
 mod io;
@@ -31,6 +32,10 @@ pub(crate) mod gmp;
 mod spl;
 mod pointers;
 mod system;
+pub(crate) use system::preg_match::{
+    passes_parameter_from as preg_passes_parameter_from,
+    uses_extended_capture as preg_match_uses_extended_capture,
+};
 mod types;
 pub(crate) mod xml;
 #[cfg(test)]

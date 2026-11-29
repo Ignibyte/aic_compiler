@@ -9,6 +9,33 @@
 
 use super::*;
 
+/// Returns the catchable `Error` message recorded for a private/protected method call at
+/// `expr` that PHP only rejects at runtime, or `None` when the call is accessible.
+pub(super) fn recorded_method_access_message(
+    ctx: &LoweringContext<'_, '_>,
+    expr: &Expr,
+    op: Op,
+) -> Option<String> {
+    if !matches!(op, Op::MethodCall | Op::NullsafeMethodCall) {
+        return None;
+    }
+    ctx.throw_access_site(expr.span).and_then(|info| match &info.kind {
+        ThrowAccessKind::PrivateMethod {
+            visibility,
+            class_name,
+            method,
+        } => Some(format!(
+            "Call to {} method {}::{}() from global scope",
+            visibility, class_name, method
+        )),
+        ThrowAccessKind::UndefinedMethod { class_name, method } => Some(format!(
+            "Call to undefined method {}::{}()",
+            class_name, method
+        )),
+        _ => None,
+    })
+}
+
 /// Lowers an object method call.
 pub(super) fn lower_method_call(
     ctx: &mut LoweringContext<'_, '_>,
@@ -21,31 +48,37 @@ pub(super) fn lower_method_call(
     // A statically-decided private/protected method access from an inaccessible
     // scope raises a catchable `Error` in PHP rather than a compile-time error,
     // but the receiver expression must still be evaluated first.
-    let throw_access_message = if op == Op::MethodCall {
-        ctx.throw_access_sites.get(&expr.span).and_then(|info| {
-            if let ThrowAccessKind::PrivateMethod {
-                visibility,
-                class_name,
-                method: m,
-            } = &info.kind
-            {
-                Some(format!(
-                    "Call to {} method {}::{}() from global scope",
-                    visibility, class_name, m
-                ))
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
+    let throw_access_message = recorded_method_access_message(ctx, expr, op);
+    // A call through a resolved callable value asks for unrecorded scalar checks; the
+    // receiver's own calls (`[new P($x), "m"]`) must not consume that request.
+    let unrecorded_scalar_guards = std::mem::take(&mut ctx.scalar_guards_unrecorded);
     let object_expr = object;
-    let object = lower_member_receiver(ctx, object_expr, expr);
+    let mut object = lower_member_receiver(ctx, object_expr, expr);
+    // PHP checks method visibility before it decides whether the call is instance or
+    // static, so a recorded private/protected access must throw before the static-only
+    // reroute below can run the method.
+    if let Some(message) = throw_access_message {
+        release_owning_receiver_temporary(ctx, object, expr.span);
+        return crate::ir_lower::stmt::lower_throw_access_error_expr(ctx, &message, expr.span);
+    }
+    // PHP permits `$object->staticMethod()` and resolves the static method from the
+    // object's class. The checker accepts that shape alongside the instance table; here
+    // the receiver is evaluated for its side effects, then the call is emitted through the
+    // static-method path so codegen never passes the object as `$this`.
+    if op == Op::MethodCall {
+        ctx.scalar_guards_unrecorded = unrecorded_scalar_guards;
+        let rerouted = try_static_only_method_through_receiver(ctx, object, method, args, expr);
+        ctx.scalar_guards_unrecorded = false;
+        if let Some(result) = rerouted {
+            return result;
+        }
+    }
+    // These reflection methods initialize the reflected class (deferred default errors and
+    // property-default deprecations), like php-src does.
     if op == Op::MethodCall && args.is_empty()
-        && ctx.classes.values().any(|class| class.deferred_property_default_error.is_some())
         && matches!(php_symbol_key(method).as_str(),
             "getdefaultproperties" | "getstaticproperties" | "newinstancewithoutconstructor")
+        && ctx.classes.keys().any(|class| crate::ir_lower::property_default_errors::has_initialization_effect(ctx, class))
     {
         if is_reflection_class_construction_receiver(ctx, object.value) {
             let owns_receiver = ctx.value_is_owning_temporary(object)
@@ -61,12 +94,13 @@ pub(super) fn lower_method_call(
                 Some(expr.span));
             let name = lower_property_get_from_value(ctx, borrowed, "__name", Op::PropGet, expr);
             crate::ir_lower::property_default_errors::for_dynamic_class(ctx, name, expr.span);
+            if php_symbol_key(method) == "getdefaultproperties" {
+                crate::ir_lower::property_default_errors::for_reflection_default_properties(
+                    ctx, name, expr.span,
+                );
+            }
             if owns_receiver { ctx.unguard_call_argument(object.value, expr.span); }
         }
-    }
-    if let Some(message) = throw_access_message {
-        release_owning_receiver_temporary(ctx, object, expr.span);
-        return crate::ir_lower::stmt::lower_throw_access_error_expr(ctx, &message, expr.span);
     }
     if op == Op::MethodCall && value_is_definitely_null(ctx, object.value) {
         let null_value = lower_null(ctx, expr);
@@ -87,6 +121,7 @@ pub(super) fn lower_method_call(
     }
     if op == Op::MethodCall
         && (value_is_nullable(ctx, object.value)
+            || value_may_be_false(ctx, object.value)
             || value_may_carry_container_miss(ctx, object.value))
     {
         return lower_nullable_regular_method_call(ctx, object, method, args, expr);
@@ -107,7 +142,7 @@ pub(super) fn lower_method_call(
     if op == Op::MethodCall
         && is_reflection_class_new_instance_without_constructor_call(ctx, object.value, method)
     {
-        return lower_reflection_class_new_instance_without_constructor(ctx, object, args, expr);
+        return lower_reflection_class_new_instance_without_constructor(ctx, Some(object_expr), object, args, expr);
     }
     if op == Op::MethodCall {
         if let Some(value) = lower_reflection_class_static_property_value_call(
@@ -130,6 +165,11 @@ pub(super) fn lower_method_call(
     if op == Op::MethodCall && reflection_property_reflected_target(ctx, object_expr).is_some() {
         // Specialized property calls still evaluate a reflector receiver. Keep its
         // independent owner through argument/guard throws and retire it on success.
+        if ctx.value_is_owned_unboxed_local_load(object.value) {
+            let source = object;
+            object = crate::ir_lower::ownership::acquire_lifetime_pin_if_refcounted(ctx, source, Some(expr.span));
+            crate::ir_lower::ownership::release_if_owned(ctx, source, Some(expr.span));
+        }
         let pins = pin_in_flight_owners(ctx, &[object.value], expr.span);
         let result = lower_reflection_property_value_call(ctx, Some(object_expr), method, args, expr);
         unpin_in_flight_owners(ctx, pins, expr.span);
@@ -137,10 +177,22 @@ pub(super) fn lower_method_call(
             return stabilize_borrowed_result_and_release_receiver(ctx, object, value, expr.span);
         }
     }
-    if matches!(
-        ctx.builder.value_php_type(object.value).codegen_repr(),
-        PhpType::Callable
-    ) {
+    // A declared `callable` keeps its PHP value in a boxed cell. `__invoke` needs its
+    // descriptor; the Closure methods apply only when the value is a Closure.
+    if ctx.builder.value_php_type(object.value) == PhpType::DeclaredCallable {
+        let method_key = php_symbol_key(method);
+        if method_key == "__invoke" {
+            object = super::declared_callables::normalize_declared_callable(ctx, object, expr.span);
+        } else if matches!(method_key.as_str(), "bindto" | "call") {
+            return super::declared_callables::lower_declared_callable_closure_method(
+                ctx, object, method, args, expr,
+            );
+        }
+    }
+    if matches!(ctx.builder.value_php_type(object.value).codegen_repr(), PhpType::Callable) {
+        if php_symbol_key(method) == "__invoke" {
+            return lower_expr_call_from_value(ctx, object, args, expr);
+        }
         if let Some(result) =
             lower_closure_bind_method(ctx, object_expr, &object, method, args, expr)
         {
@@ -150,15 +202,13 @@ pub(super) fn lower_method_call(
     if let Some(call) = enum_interface_calls::lower_enum_interface_call(ctx, object, method, args, op, expr) {
         return call;
     }
-    let magic_args;
-    let (dispatch_method, args) = if let Some(args) =
-        magic_call_dispatch_args(ctx, object.value, method, args, object_expr.span)
-    {
-        magic_args = args;
-        ("__call", magic_args.as_slice())
-    } else {
-        (method, args)
-    };
+    if let Some(call) = selected_native_methods::lower(ctx, object, method, args, op, expr) {
+        return call;
+    }
+    if let Some(call) = magic_method_calls::lower(ctx, object, method, args, op, expr) {
+        return call;
+    }
+    let dispatch_method = method;
     let result_type = method_call_result_type(ctx, object.value, dispatch_method, op, expr);
     let sig = method_call_argument_signature(ctx, object_expr, object.value, dispatch_method);
     promote_pdo_binding_ref_argument(ctx, object.value, dispatch_method, args);
@@ -174,28 +224,45 @@ pub(super) fn lower_method_call(
     let result_staging = prepublish_user_call_result(
         ctx, sig.as_ref(), &return_alias, &result_type, expr.span,
     );
-    let receiver_class = match ctx.builder.value_php_type(object.value).codegen_repr() {
-        PhpType::Object(class_name) => Some(class_name.trim_start_matches('\\').to_string()),
-        _ => None,
-    };
+    // A nullable receiver (`?C`, as `C::parse()` returns) still names `C` in the scalar
+    // parameter guard's `TypeError`, as PHP does.
+    let receiver_class =
+        crate::types::checker::single_object_class_name(&ctx.builder.value_php_type(object.value));
     // A concrete local load may later unbox physical Mixed storage after eval widens
     // its slot. Acquiring a root is safe for both borrowed and independently owned loads.
     let (object, receiver_owner) = root_method_receiver(ctx, object, expr.span);
+    emit_native_factory_method_lookup(ctx, object, method, expr.span);
     let mut operands = vec![object.value];
+    let reference_property_guard_mark = ctx.reference_property_guards.len();
     begin_call_argument_evaluation(ctx);
     name_method_argument_callee(ctx, object.value, dispatch_method, method);
+    ctx.call_argument_evaluation_scopes
+        .last_mut()
+        .expect("call argument scope")
+        .live_property_reference_arguments = !args.iter().any(is_spread_arg);
     let call_description = receiver_class
-        .map(|class_name| format!("{class_name}::{dispatch_method}"))
+        .map(|class_name| super::scalar_param_guards::method_guard_description(ctx, &class_name, dispatch_method, false))
         .unwrap_or_else(|| dispatch_method.to_string());
     let previous_description = ctx.call_description.replace(call_description);
+    let previous_call_site = ctx.call_site_span.replace(expr.span);
     let ref_place_rewrite = sig.as_ref().and_then(|signature| {
         super::ref_place_args::rewrite_typed_property_ref_args(ctx, signature, args)
     });
     let call_args = ref_place_rewrite
         .as_ref()
         .map_or(args, |rewrite| rewrite.args.as_slice());
+    ctx.scalar_guards_unrecorded = unrecorded_scalar_guards;
     let arg_values = lower_args_with_signature(ctx, sig.as_ref(), call_args);
+    ctx.scalar_guards_unrecorded = false;
     ctx.call_description = previous_description;
+    ctx.call_site_span = previous_call_site;
+    // php-src initializes the reflected class once the arguments are evaluated, whether the
+    // static property exists or not.
+    if op == Op::MethodCall
+        && matches!(php_symbol_key(dispatch_method).as_str(), "getstaticpropertyvalue" | "setstaticpropertyvalue")
+    {
+        initialize_reflected_class_from_receiver(ctx, object, expr);
+    }
     let mut arg_values = arg_values;
     if method_is_fiber_start(ctx, object.value, dispatch_method) {
         for argument in &mut arg_values {
@@ -220,6 +287,11 @@ pub(super) fn lower_method_call(
         expr.span,
     );
     operands.extend(arg_values.iter().copied());
+    super::object_construction::publish_constructor_call_strictness(
+        ctx,
+        dispatch_method,
+        expr.span,
+    );
     let data = ctx.intern_string(dispatch_method);
     let call = ctx.emit_value(
         op,
@@ -234,6 +306,11 @@ pub(super) fn lower_method_call(
         ctx, call, sig.as_ref(), reference_staging.as_ref(), expr.span,
     );
     stage_call_result(ctx, result_staging.as_ref(), call, expr.span);
+    super::enum_argument_guards::drain_reference_property_guards(
+        ctx,
+        reference_property_guard_mark,
+        expr.span,
+    );
     release_owned_call_arg_temporaries_with_roots(
         ctx,
         &arg_values,
@@ -256,27 +333,90 @@ pub(super) fn lower_method_call(
     finish_reference_return_value(ctx, call, reference_staging, expr.span)
 }
 
-/// Builds synthetic `__call` arguments when a class lacks the requested method.
-pub(super) fn magic_call_dispatch_args(
+/// Native factories can create abstract wrappers, whose method error precedes argument effects.
+pub(super) fn emit_native_factory_method_lookup(
+    ctx: &mut LoweringContext<'_, '_>, object: LoweredValue, method: &str, span: Span,
+) {
+    if !ctx.classes.contains_key("SimpleXMLElement") { return; }
+    let key = php_symbol_key(method);
+    let receiver_type = ctx.builder.value_php_type(object.value);
+    if let Some((class, _)) = singular_object_class(&receiver_type) {
+        if ctx.classes.get(class.trim_start_matches('\\'))
+            .is_some_and(|info| info.method_impl_classes.contains_key(&key)) { return; }
+    }
+    let data = ctx.intern_string(method);
+    ctx.emit_void(Op::MethodLookup, vec![object.value], Some(Immediate::Data(data)),
+        Op::MethodLookup.default_effects(), Some(span));
+}
+
+/// Returns whether a receiver type carries PHP's `false` failure sentinel.
+///
+/// Inspect the semantic type, not `codegen_repr()`: a union lowers to `Mixed`, so reading the
+/// representation here made every `Object|false` factory return look false-free and sent it
+/// through the direct dispatcher's "on null" fatal.
+fn value_may_be_false(ctx: &LoweringContext<'_, '_>, value: crate::ir::ValueId) -> bool {
+    match ctx.builder.value_php_type(value) {
+        PhpType::False => true,
+        PhpType::Union(members) => members.contains(&PhpType::False),
+        _ => false,
+    }
+}
+
+/// Returns the single object class of a receiver, allowing `false`/`null` failure branches.
+fn method_receiver_single_class(ty: &PhpType) -> Option<&str> {
+    match ty {
+        PhpType::Object(name) => Some(name.as_str()),
+        PhpType::Union(members) => {
+            let mut found: Option<&str> = None;
+            for member in members {
+                match member {
+                    PhpType::Object(name) => {
+                        if found.is_some_and(|existing| existing != name.as_str()) {
+                            return None;
+                        }
+                        found = Some(name.as_str());
+                    }
+                    PhpType::Void | PhpType::False => {}
+                    _ => return None,
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+/// Returns the receiver's class when `method` exists only in its static method table.
+///
+/// The checker accepts `$object->staticMethod()` because PHP resolves it statically; this
+/// predicate is the lowering-side half of that rule. A class that declares an instance
+/// method of the same name keeps ordinary instance dispatch.
+pub(super) fn static_only_method_class(
     ctx: &LoweringContext<'_, '_>,
     object: crate::ir::ValueId,
     method: &str,
-    args: &[Expr],
-    span: Span,
-) -> Option<Vec<Expr>> {
-    if method_signature(ctx, object, method).is_some() {
+) -> Option<String> {
+    let class_name = match ctx.builder.value_php_type(object).codegen_repr() {
+        PhpType::Object(class_name) => class_name.trim_start_matches('\\').to_string(),
+        _ => return None,
+    };
+    let key = php_symbol_key(method);
+    let class_info = ctx.classes.get(class_name.as_str())?;
+    if class_info.methods.contains_key(&key) {
         return None;
     }
-    let object_ty = ctx.builder.value_php_type(object);
-    let Some((class_name, _)) = singular_object_class(&object_ty) else {
-        return None;
-    };
-    let normalized = class_name.trim_start_matches('\\');
-    class_method_signature(ctx, normalized, &php_symbol_key("__call"))?;
-    Some(vec![
-        Expr::new(ExprKind::StringLiteral(method.to_string()), span),
-        Expr::new(ExprKind::ArrayLiteral(args.to_vec()), span),
-    ])
+    class_info.static_methods.contains_key(&key).then_some(class_name)
+}
+
+/// Builds the static receiver naming `class_name` for a static call via an instance.
+pub(super) fn static_receiver_for_class_name(class_name: &str) -> crate::parser::ast::StaticReceiver {
+    use crate::parser::ast::StaticReceiver;
+    let parts = class_name
+        .trim_start_matches('\\')
+        .split('\\')
+        .map(str::to_string)
+        .collect();
+    StaticReceiver::Named(crate::names::Name::qualified(parts))
 }
 
 /// Returns the signature to use for method-call argument normalization.
@@ -308,7 +448,10 @@ fn narrowed_receiver_argument_signature(
     method: &str,
 ) -> Option<FunctionSig> {
     let object_ty = ctx.builder.value_php_type(object);
-    let (class_name, _) = singular_object_class(&object_ty)?;
+    // A factory-style `Object|false` receiver still has one object class after the success
+    // branch. Accept it here so the call gets the callee signature and fills trailing
+    // defaults; the call remains a dynamic dispatch that throws on the `false` branch.
+    let class_name = method_receiver_single_class(&object_ty)?;
     let normalized = class_name.trim_start_matches('\\');
     if normalized.is_empty()
         || ctx.has_eval_barrier()
@@ -316,7 +459,11 @@ fn narrowed_receiver_argument_signature(
     {
         return None;
     }
-    common_dynamic_method_signature(ctx, &php_symbol_key(method))
+    if php_symbol_key(method) == "__construct" {
+        class_method_signature(ctx, normalized, &php_symbol_key(method)).cloned()
+    } else {
+        common_dynamic_method_signature(ctx, &php_symbol_key(method))
+    }
 }
 
 /// Returns true when a method call targets PHP's built-in `Fiber::start()`.
@@ -354,6 +501,33 @@ pub(super) fn lower_nullable_regular_method_call(
     let merge = ctx
         .builder
         .create_named_block("method.nullable.merge", Vec::new());
+    // `?Object` and `Object|false` factory returns both need an object-tag check. Truthiness
+    // is wrong here: an empty SimpleXMLElement converts to false even though it is an object.
+    let is_object = ctx.emit_value(
+        Op::TypePredicate,
+        vec![object.value],
+        Some(Immediate::TypePredicate(crate::ir::PhpTypePredicate::Object)),
+        PhpType::Bool,
+        Op::TypePredicate.default_effects(),
+        Some(expr.span),
+    );
+    ctx.builder.terminate(Terminator::CondBr {
+        cond: is_object.value,
+        then_target: call_block,
+        then_args: Vec::new(),
+        else_target: fatal_block,
+        else_args: Vec::new(),
+    });
+
+    ctx.builder.position_at_end(fatal_block);
+    // `?Object` only reaches null here, while `Object|false` factory returns carry false.
+    // PHP names the actual value in the fatal, so split the two messages.
+    let null_block = ctx
+        .builder
+        .create_named_block("method.null.fatal", Vec::new());
+    let false_block = ctx
+        .builder
+        .create_named_block("method.false.fatal", Vec::new());
     let is_null = ctx.emit_value(
         Op::IsNull,
         vec![object.value],
@@ -364,20 +538,63 @@ pub(super) fn lower_nullable_regular_method_call(
     );
     ctx.builder.terminate(Terminator::CondBr {
         cond: is_null.value,
-        then_target: fatal_block,
+        then_target: null_block,
         then_args: Vec::new(),
-        else_target: call_block,
+        else_target: false_block,
         else_args: Vec::new(),
     });
 
-    ctx.builder.position_at_end(fatal_block);
+    ctx.builder.position_at_end(null_block);
     terminate_method_call_on_null(ctx, method);
 
+    ctx.builder.position_at_end(false_block);
+    terminate_method_call_on_false(ctx, method);
+
     ctx.builder.position_at_end(call_block);
-    let call = lower_method_call_with_receiver(ctx, object, method, args, Op::MethodCall, expr);
+    // Re-entering a constructor on an existing `Object|false` view must dispatch against
+    // the concrete class so omitted defaults are filled and `__construct` mutates `$this`.
+    // Other nullable/interface methods keep their existing Mixed dispatcher.
+    let call_object = if php_symbol_key(method) == "__construct" {
+        match method_receiver_single_class(&ctx.builder.value_php_type(object.value)) {
+            Some(class_name) => {
+                let target = PhpType::Object(class_name.to_string());
+                ctx.emit_owned_value(
+                    Op::MixedUnbox,
+                    vec![object.value],
+                    None,
+                    target.clone(),
+                    Op::mixed_unbox_effects(&target),
+                    Some(expr.span),
+                )
+            }
+            None => object,
+        }
+    } else {
+        object
+    };
+    let call = lower_method_call_with_receiver(ctx, call_object, method, args, Op::MethodCall, expr);
     store_value_into_temp(ctx, &temp_name, result_type.clone(), call, expr.span);
     branch_to(ctx, merge);
 
     ctx.builder.position_at_end(merge);
     take_owned_temp(ctx, &temp_name, expr.span)
+}
+
+/// Initializes the class a `ReflectionClass` receiver reflects (deferred default errors and
+/// property-default deprecations), reading its runtime name without consuming the receiver.
+fn initialize_reflected_class_from_receiver(
+    ctx: &mut LoweringContext<'_, '_>,
+    object: LoweredValue,
+    expr: &Expr,
+) {
+    if !is_reflection_class_construction_receiver(ctx, object.value)
+        || !ctx.classes.keys().any(|class| crate::ir_lower::property_default_errors::has_initialization_effect(ctx, class))
+    {
+        return;
+    }
+    let borrowed = ctx.emit_value(Op::Borrow, vec![object.value], None,
+        ctx.builder.value_php_type(object.value).clone(), Op::Borrow.default_effects(),
+        Some(expr.span));
+    let name = lower_property_get_from_value(ctx, borrowed, "__name", Op::PropGet, expr);
+    crate::ir_lower::property_default_errors::for_dynamic_class(ctx, name, expr.span);
 }

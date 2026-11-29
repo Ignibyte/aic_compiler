@@ -68,6 +68,7 @@ mod str_split;
 mod str_split_count;
 mod str_word_count;
 mod addslashes;
+mod addcslashes;
 mod stripslashes;
 mod nl2br;
 mod base_convert;
@@ -106,6 +107,7 @@ mod vsprintf;
 mod md5;
 mod sha1;
 mod crc32;
+pub(crate) mod ctype;
 mod iconv;
 mod mbstring;
 mod hash;
@@ -235,6 +237,13 @@ pub use str_split::emit_str_split;
 pub use str_split_count::emit_str_split_count;
 /// Emit string to array split helper.
 pub use addslashes::emit_addslashes;
+/// Emit addcslashes escaping helper.
+pub use addcslashes::emit_addcslashes;
+/// Character-list diagnostics shared with the fixed data section.
+pub(crate) use addcslashes::{
+    ADDCSLASHES_INCREMENT_WARNING, ADDCSLASHES_LEFT_WARNING, ADDCSLASHES_PLAIN_WARNING,
+    ADDCSLASHES_RIGHT_WARNING,
+};
 /// Emit addslashes escaping helper.
 pub use stripslashes::emit_stripslashes;
 /// Emit stripslashes unescaping helper.
@@ -307,7 +316,7 @@ pub use sha1::emit_sha1;
 pub use crc32::{emit_crc32, CRC32_TABLE, CRC32_TABLE8};
 /// Emits the optional shared mbstring bridge result adapters.
 pub use iconv::emit_iconv;
-pub use mbstring::emit_mbstring;
+pub use mbstring::{emit_mb_strlen_utf8, emit_mbstring};
 /// Emit SHA1 hash helper.
 pub use hash::emit_hash;
 /// Emit generic hash helper.

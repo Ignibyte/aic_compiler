@@ -679,6 +679,10 @@ fn terminator_preserves_concat_state(term: &Terminator) -> bool {
 
 /// Returns whether `inst` is unconditionally non-inert regardless of operand or slot types.
 fn is_unconditional_concat_barrier(inst: &Instruction) -> bool {
+    if matches!(inst.op, Op::ArraySet | Op::HashSet | Op::HashSetValue | Op::DescriptorArgSet | Op::ArraySetMixedKey) {
+        // These defaults include callbacks, but a typed operand proof can rule them out.
+        return false;
+    }
     !inst
         .effects
         .intersection(Effects::ALLOC_CONCAT | Effects::OUTPUT | Effects::MAY_WARN)
@@ -740,7 +744,8 @@ impl<'a> ConcatInertAnalysis<'a> {
                     | Op::RetainLocalRefCell
                     | Op::BindRefCellPtr
                     | Op::AdoptRefCellPtr,
-                    Some(Immediate::LocalSlotPair { first, second }),
+                    Some(Immediate::LocalSlotPair { first, second })
+                    | Some(Immediate::PropertyRefCell { first, second, .. }),
                 ) => {
                     if let Some(entry) = slot_never_ref_cell.get_mut(first.as_raw() as usize) {
                         *entry = false;
@@ -797,6 +802,10 @@ impl<'a> ConcatInertAnalysis<'a> {
                             | Op::ZeroLocalSlot
                             | Op::PushCallOperandOwner
                             | Op::PopCallOperandOwner
+                            // A key fetch that names its variable's slot only moves the
+                            // scalar cell the slot holds into its result (or leaves the
+                            // slot alone): it never stores a new value there.
+                            | Op::IterCurrentKey
                     ) {
                         slot_disqualified[s_idx] = true;
                     }
@@ -927,6 +936,11 @@ impl<'a> ConcatInertAnalysis<'a> {
             Op::PhpRelCmp if super::numeric_domain::comparison(inst) => {
                 return super::numeric_domain::inputs(self.function, &inst.operands);
             }
+            // Two numeric operands compare without the number-to-string leg, so the selection
+            // only allocates its result cell and never touches concat scratch.
+            Op::MixedMinMax if super::numeric_domain::min_max(inst) => {
+                return super::numeric_domain::inputs(self.function, &inst.operands);
+            }
             Op::IterStart
             | Op::IterNext
             | Op::IterCurrentKey
@@ -936,6 +950,13 @@ impl<'a> ConcatInertAnalysis<'a> {
             _ => {}
         }
 
+        // Proven container writes can be inert even though the opcode's default also
+        // covers unknown reference markers and destructor-bearing Mixed payloads.
+        if matches!(inst.op, Op::ArraySet | Op::HashSet | Op::HashSetValue | Op::DescriptorArgSet | Op::ArraySetMixedKey)
+            && self.container_write_is_concat_inert(inst)
+        {
+            return true;
+        }
         if inst
             .effects
             .intersects(Effects::ALLOC_CONCAT | Effects::OUTPUT | Effects::MAY_WARN)
@@ -1084,6 +1105,7 @@ impl<'a> ConcatInertAnalysis<'a> {
             | Op::ArrayPush
             | Op::MixedArrayAppend
             | Op::HashSet
+            | Op::HashSetValue
             | Op::DescriptorArgSet
             | Op::HashAppend
             | Op::SlotDetach => self.container_write_is_concat_inert(inst),
@@ -1438,7 +1460,7 @@ impl<'a> ConcatInertAnalysis<'a> {
         let Some(container_meta) = self.function.value(container) else {
             return false;
         };
-        if matches!(inst.op, Op::ArraySet | Op::HashSet | Op::DescriptorArgSet) {
+        if matches!(inst.op, Op::ArraySet | Op::HashSet | Op::HashSetValue | Op::DescriptorArgSet | Op::ArraySetMixedKey) {
             let Some(&key) = inst.operands.get(1) else {
                 return false;
             };
@@ -1597,6 +1619,7 @@ fn is_tracked_container_write_op(op: Op) -> bool {
             | Op::ArraySet
             | Op::ArraySetMixedKey
             | Op::HashSet
+            | Op::HashSetValue
             | Op::DescriptorArgSet
             | Op::HashSpread
     )

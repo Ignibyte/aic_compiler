@@ -34,9 +34,13 @@ use crate::numeric_string::{scan_numeric_prefix, NumericScan};
 use crate::types::PhpType;
 
 mod union;
+mod native_selections;
+pub(crate) use native_selections::{
+    native_selection_reference_receiver, native_selection_reference_receiver_type,
+};
 pub(crate) use union::{
-    runtime_int_binding_needs_diagnostics, runtime_scalar_param_binding,
-    runtime_strict_param_acceptance, runtime_weak_int_param_acceptance,
+    runtime_int_binding_needs_diagnostics, runtime_reference_param_acceptance,
+    runtime_scalar_param_binding, runtime_strict_param_acceptance, runtime_weak_int_param_acceptance,
 };
 
 /// How a declared parameter binds an argument whose type does not already match.
@@ -65,6 +69,85 @@ pub(crate) enum ParamBinding {
     ObjectGuard,
     /// No PHP parameter-binding rule applies; the caller keeps its existing diagnostic.
     Rejected,
+}
+
+/// Runtime acceptance classes carried by managed typed-property reference cells.
+///
+/// The codes are shared by EIR lowering, which selects one from the property's declared type,
+/// and the runtime guard, which enforces it before a callee write is coerced into the cell.
+pub(crate) const PROPERTY_REF_TYPE_INT: u8 = 1;
+pub(crate) const PROPERTY_REF_TYPE_STRING: u8 = 2;
+pub(crate) const PROPERTY_REF_TYPE_FLOAT: u8 = 3;
+pub(crate) const PROPERTY_REF_TYPE_BOOL: u8 = 4;
+pub(crate) const PROPERTY_REF_TYPE_FALSE: u8 = 5;
+pub(crate) const PROPERTY_REF_TYPE_ARRAY: u8 = 6;
+
+/// Returns the runtime acceptance class for a property that supports typed-reference writes.
+pub(crate) fn property_ref_type_code(ty: &PhpType) -> Option<u8> {
+    if matches!(ty, PhpType::False) {
+        return Some(PROPERTY_REF_TYPE_FALSE);
+    }
+    Some(match ty.codegen_repr() {
+        PhpType::Int | PhpType::Narrow(_) => PROPERTY_REF_TYPE_INT,
+        PhpType::Str => PROPERTY_REF_TYPE_STRING,
+        PhpType::Float => PROPERTY_REF_TYPE_FLOAT,
+        PhpType::Bool => PROPERTY_REF_TYPE_BOOL,
+        PhpType::Array(_) | PhpType::AssocArray { .. } => PROPERTY_REF_TYPE_ARRAY,
+        _ => return None,
+    })
+}
+
+/// Returns the declared scalar that a runtime-typed argument bound to parameter `index` is
+/// checked against before the call, or `None` when PHP accepts any value there.
+///
+/// Only a by-value, non-variadic parameter declared exactly `int`, `float`, `string` or `bool`
+/// qualifies: `?T`, unions and `mixed` accept `null`, and so does a parameter whose default is
+/// `null` (PHP makes it implicitly nullable). EIR lowering emits the check only for such a
+/// parameter and only for an argument the checker recorded through
+/// [`runtime_scalar_guard_needed`].
+pub(crate) fn runtime_scalar_guard_param(
+    sig: &crate::types::FunctionSig,
+    index: usize,
+) -> Option<&PhpType> {
+    if index >= crate::types::call_args::regular_param_count(sig)
+        || !sig.declared_params.get(index).copied().unwrap_or(false)
+        || sig.ref_params.get(index).copied().unwrap_or(false)
+    {
+        return None;
+    }
+    let (_, declared) = sig.params.get(index)?;
+    if !matches!(declared, PhpType::Int | PhpType::Float | PhpType::Str | PhpType::Bool) {
+        return None;
+    }
+    if matches!(sig.defaults.get(index), Some(Some(default)) if matches!(default.kind, ExprKind::Null)) {
+        return None;
+    }
+    Some(declared)
+}
+
+/// Returns whether an argument of static type `actual` can hold a value PHP rejects for a
+/// declared scalar parameter, so the runtime check must run.
+///
+/// Coercive mode accepts every scalar; `strict_types=1` accepts the exact type, plus `int` for
+/// `float`. Only `mixed` and unions reach a runtime decision: a concrete scalar is converted (or
+/// rejected) at compile time, and a concrete non-scalar is already a checker error.
+pub(crate) fn runtime_scalar_guard_needed(declared: &PhpType, actual: &PhpType, strict: bool) -> bool {
+    match actual {
+        PhpType::Mixed => true,
+        PhpType::Union(members) => !members.iter().all(|member| {
+            if strict {
+                member == declared
+                    || (*declared == PhpType::Float && *member == PhpType::Int)
+                    || (*declared == PhpType::Bool && *member == PhpType::False)
+            } else {
+                matches!(
+                    member,
+                    PhpType::Int | PhpType::Float | PhpType::Str | PhpType::Bool | PhpType::False
+                )
+            }
+        }),
+        _ => false,
+    }
 }
 
 /// Returns whether a property type can be written back from a boxed by-reference result.
@@ -152,10 +235,18 @@ pub(crate) fn classify_param_binding(
     {
         return classify_numeric_binding(expected, arg);
     }
+    // A `mixed` or `object|null` argument reaches a class, interface, `object` or nullable
+    // class parameter unchanged; EIR lowering checks its class at the call site.
+    if crate::types::object_boundary::runtime_object_boundary(expected, actual).is_some() {
+        return ParamBinding::ObjectGuard;
+    }
     // A union that names the declared class plus exactly one of `false`/`null` is accepted by
     // PHP at compile time; the call throws `TypeError` at runtime when the other alternative is
     // the one supplied. EIR lowering inserts that instance guard.
     if let PhpType::Object(expected_class) = expected {
+        if matches!(actual, PhpType::Mixed) {
+            return ParamBinding::ObjectGuard;
+        }
         if let PhpType::Union(members) = actual {
             let expected_object = PhpType::Object(expected_class.clone());
             let has_expected = members.iter().filter(|member| **member == expected_object).count() == 1;
@@ -632,7 +723,7 @@ mod tests {
         assert!(detail.contains("`(int)` cast"), "{}", detail);
     }
 
-    /// Verifies only an exact `Class|false` / `Class|null` union earns the runtime object guard.
+    /// Verifies Mixed and exact `Class|false` / `Class|null` unions earn the runtime object guard.
     #[test]
     fn object_union_binding_requires_the_declared_class_plus_false_or_null() {
         let arg = Expr::new(
@@ -640,6 +731,10 @@ mod tests {
             crate::span::Span::dummy(),
         );
         let class = PhpType::Object("Marker".to_string());
+        assert_eq!(
+            classify_param_binding(&class, &PhpType::Mixed, &arg),
+            ParamBinding::ObjectGuard
+        );
         assert_eq!(
             classify_param_binding(
                 &class,

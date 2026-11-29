@@ -54,6 +54,11 @@ pub(crate) fn diverging_overrides(
     receiver: &str,
     method_key: &str,
 ) -> Vec<DivergingOverride> {
+    // A constructor runs on the exact class being built, never through the receiver's runtime
+    // class, so a subclass `__construct` with another signature is not an override to dispatch.
+    if method_key == "__construct" {
+        return Vec::new();
+    }
     let receiver = receiver.trim_start_matches('\\');
     let (declared, receiver_impl) = if let Some(class) = classes.get(receiver) {
         let Some(sig) = class.methods.get(method_key) else {

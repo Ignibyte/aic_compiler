@@ -1,0 +1,12 @@
+{
+  "ci": "ghcr.io/illegalstudio/elephc-ci@sha256:46f08dcfd103c7fdc041016c6981cdd49c9bafa063d5854cde63f7019200786e",
+  "kdc": "ghcr.io/illegalstudio/elephc-ci@sha256:0cfe7b6e974d09132ae7389430880db63664954411fd3eba23b01944463abf02",
+  "pdo": "ghcr.io/illegalstudio/elephc-ci@sha256:3c46423f5ff395ae11629fb600eb52ee65330d769fa5096660dc5d116496d2a8",
+  "pdo-core": "ghcr.io/illegalstudio/elephc-ci@sha256:46f08dcfd103c7fdc041016c6981cdd49c9bafa063d5854cde63f7019200786e",
+  "php-nts": "ghcr.io/illegalstudio/elephc-ci@sha256:b3b0ab7bf4a0cc33ce419d4fec07614c753b1c1ff9b048cedd454f1cc08af8e4",
+  "php-ts": "ghcr.io/illegalstudio/elephc-ci@sha256:df3ca09297d5d67a21b7e3f9ecfb99489a840bcb47fb46a370eb377660766118",
+  "reference84": "ghcr.io/illegalstudio/elephc-ci@sha256:a5fab7b384963dc9d1958911614c85e6f116e72d7777052d19c25523586efb2f",
+  "reference85": "ghcr.io/illegalstudio/elephc-ci@sha256:d8687e9f197be57d0bbeb2e49eba84afce498efd07f1d25264f9695d0f7564a4",
+  "smoke": "ghcr.io/illegalstudio/elephc-ci@sha256:2f881af17791b8e0957aa5faf429b16bf11194ecbada8c74bbaa1afb05762a02",
+  "smoke22": "ghcr.io/illegalstudio/elephc-ci@sha256:b8913e9c97e26c2036ba58d30bdfe3609b10347e19c51b1807a2889422db4fc7"
+}

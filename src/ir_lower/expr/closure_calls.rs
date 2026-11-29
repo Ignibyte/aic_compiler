@@ -9,6 +9,45 @@
 
 use super::*;
 
+/// Returns the `Class::method` a bound method callable's scalar-parameter checks name, or
+/// `None` for any other target or a receiver whose class is unknown.
+pub(super) fn instance_callable_guard_description(
+    ctx: &LoweringContext<'_, '_>,
+    target: &StaticCallableBinding,
+) -> Option<String> {
+    let StaticCallableBinding::InstanceMethod { object, method, .. } = target else {
+        return None;
+    };
+    let class_name = instance_callable_object_class(ctx, object)?;
+    Some(super::scalar_param_guards::method_guard_description(ctx, &class_name, method, false))
+}
+
+/// Lowers the arguments a bound method callable binds with the method's signature.
+///
+/// They get the same scalar-parameter checks as the method call the callable stands for,
+/// named by `guard_description`. The checker recorded no argument sites for such a call, so
+/// the checks decide from the value types. Without a description nothing is checked.
+pub(super) fn lower_bound_method_args(
+    ctx: &mut LoweringContext<'_, '_>,
+    signature: Option<&FunctionSig>,
+    args: &[Expr],
+    guard_description: Option<String>,
+    span: Span,
+) -> Vec<crate::ir::ValueId> {
+    let previous_description = ctx.call_description.take();
+    let previous_call_site = ctx.call_site_span;
+    if let Some(description) = guard_description {
+        ctx.call_description = Some(description);
+        ctx.call_site_span = Some(span);
+        ctx.scalar_guards_unrecorded = true;
+    }
+    let values = lower_args_with_signature(ctx, signature, args);
+    ctx.scalar_guards_unrecorded = false;
+    ctx.call_description = previous_description;
+    ctx.call_site_span = previous_call_site;
+    values
+}
+
 /// Lowers a closure variable call.
 pub(super) fn lower_closure_call(ctx: &mut LoweringContext<'_, '_>, var: &str, args: &[Expr], expr: &Expr) -> LoweredValue {
     if let Some(value) = lower_invokable_object_variable_call(ctx, var, args, expr) {
@@ -17,12 +56,15 @@ pub(super) fn lower_closure_call(ctx: &mut LoweringContext<'_, '_>, var: &str, a
     let mut result_type = None;
     let mut instance_signature = None;
     let mut instance_return_alias = ReturnArgAlias::Unknown;
+    // The `Class::method` the scalar-parameter checks name for a bound method callable.
+    let mut instance_guard_description = None;
     let mut tracked_instance_descriptor_spread = false;
     let descriptor_signature = ctx.callable_param_signature(var).cloned();
     if let Some(target) = ctx.static_callable_local(var) {
         result_type = Some(static_callable_return_type(ctx, &target));
         instance_signature = instance_callable_signature(&target).cloned();
         if let StaticCallableBinding::InstanceMethod { object, method, .. } = &target {
+            instance_guard_description = instance_callable_guard_description(ctx, &target);
             if let Some(class_name) = instance_callable_object_class(ctx, object) {
                 instance_return_alias = class_method_return_arg_alias(
                     ctx,
@@ -46,6 +88,7 @@ pub(super) fn lower_closure_call(ctx: &mut LoweringContext<'_, '_>, var: &str, a
         }
     }
     let callable = ctx.load_local(var, Some(expr.span));
+    let callable = super::declared_callables::normalize_declared_callable(ctx, callable, expr.span);
     let result_type = result_type
         .or_else(|| {
             descriptor_signature
@@ -60,21 +103,27 @@ pub(super) fn lower_closure_call(ctx: &mut LoweringContext<'_, '_>, var: &str, a
             args,
             instance_signature.as_ref(),
             expr,
+            false,
         );
     }
     if instance_signature.is_none() {
-        let callable = root_descriptor_callback(ctx, callable, result_type, expr.span);
-        let arg_container = if descriptor_signature.is_some() {
+        let mut callable = root_descriptor_callback(ctx, callable, result_type, expr.span);
+        // A parameter's inferred signature can describe a different caller's callback.
+        // XML read context must use the descriptor actually selected at this invocation.
+        let arg_container = if descriptor_signature.is_some()
+            && !args.iter().any(|arg| may_be_native_selection_reference_argument(ctx, arg))
+        {
             lower_descriptor_invoker_arg_container_for_call_user_func(
                 ctx,
                 args,
                 descriptor_signature.as_ref(),
+                true,
                 expr.span,
             )
         } else {
-            lower_untyped_descriptor_invoker_arg_container(ctx, args, expr.span)
+            lower_untyped_descriptor_invoker_arg_container_for_callable(ctx, &mut callable, args, expr.span)
         };
-        return emit_callable_descriptor_invoke(ctx, callable, arg_container, expr.span);
+        return emit_callable_descriptor_invoke(ctx, callable, arg_container, false, expr.span);
     }
     let result_staging = prepublish_user_call_result(
         ctx,
@@ -83,8 +132,11 @@ pub(super) fn lower_closure_call(ctx: &mut LoweringContext<'_, '_>, var: &str, a
         &result_type,
         expr.span,
     );
+    let reference_property_guard_mark = ctx.reference_property_guards.len();
     begin_call_argument_evaluation(ctx);
-    let mut arg_values = lower_args_with_signature(ctx, instance_signature.as_ref(), args);
+    let mut arg_values = lower_bound_method_args(
+        ctx, instance_signature.as_ref(), args, instance_guard_description, expr.span,
+    );
     let evaluation_intermediates = finish_call_argument_evaluation(ctx, &mut arg_values);
     let roots = root_user_call_operands(
         ctx,
@@ -96,6 +148,9 @@ pub(super) fn lower_closure_call(ctx: &mut LoweringContext<'_, '_>, var: &str, a
     );
     let mut operands = vec![callable.value];
     operands.extend(arg_values.iter().copied());
+    // A first-class `__construct` callable is opaque at this point; php-src binds the
+    // invocation site's `strict_types`, so publish it after the arguments are evaluated.
+    super::object_construction::publish_call_strictness(ctx, expr.span);
     let call = ctx.emit_value(
         Op::ClosureCall,
         operands,
@@ -105,6 +160,11 @@ pub(super) fn lower_closure_call(ctx: &mut LoweringContext<'_, '_>, var: &str, a
         Some(expr.span),
     );
     stage_call_result(ctx, result_staging.as_ref(), call, expr.span);
+    super::enum_argument_guards::drain_reference_property_guards(
+        ctx,
+        reference_property_guard_mark,
+        expr.span,
+    );
     release_owned_call_arg_temporaries_with_roots(
         ctx,
         &arg_values,
@@ -202,7 +262,15 @@ pub(super) fn lower_expr_call(ctx: &mut LoweringContext<'_, '_>, callee: &Expr, 
     if let Some(value) = lower_bound_closure_immediate_call(ctx, callee, args, expr) {
         return value;
     }
+    // A pending binding describes the expression lowered last. Only a callee that can itself
+    // produce one (a closure literal or a rebinding call) may hand it to this call; a binding
+    // left by an earlier statement or by a closure passed as an argument inside the callee
+    // (`keep(fn () => 1)()`, `describe(fn ...); keep("x")("y")`) must not select the target.
+    ctx.clear_pending_static_callable_result();
     let lowered_callee = lower_expr(ctx, callee);
+    if !callee_may_publish_static_binding(callee) {
+        ctx.clear_pending_static_callable_result();
+    }
     // An immediately-invoked closure literal (`(fn &() => …)()`) registers its static
     // callable binding while lowering. Call it directly through the static-callable path
     // (as `$f()` does) so the closure body's signature — including a by-reference return —
@@ -233,10 +301,26 @@ pub(super) fn lower_expr_call(ctx: &mut LoweringContext<'_, '_>, callee: &Expr, 
             return take_prepublished_call_result(ctx, result_staging, value, expr.span);
         }
     }
+    let lowered_callee =
+        super::declared_callables::normalize_declared_callable(ctx, lowered_callee, expr.span);
     let result_type = dynamic_callable_result_type(ctx, lowered_callee.value, expr);
-    let lowered_callee = root_descriptor_callback(ctx, lowered_callee, result_type, expr.span);
-    let arg_container = lower_untyped_descriptor_invoker_arg_container(ctx, args, expr.span);
-    emit_callable_descriptor_invoke(ctx, lowered_callee, arg_container, expr.span)
+    let mut lowered_callee = root_descriptor_callback(ctx, lowered_callee, result_type, expr.span);
+    let arg_container = lower_untyped_descriptor_invoker_arg_container_for_callable(ctx, &mut lowered_callee, args, expr.span);
+    emit_callable_descriptor_invoke(ctx, lowered_callee, arg_container, false, expr.span)
+}
+
+/// Returns whether lowering `callee` itself can publish the static binding of its result: a
+/// closure literal or first-class callable (also through an assignment), or a
+/// `Closure::bind` / `->bindTo()` rebinding of one.
+fn callee_may_publish_static_binding(callee: &Expr) -> bool {
+    match &callee.kind {
+        ExprKind::Closure { .. } | ExprKind::FirstClassCallable(_) => true,
+        // `($f = function () {...})()` evaluates to the assigned closure.
+        ExprKind::Assignment { value, .. } => callee_may_publish_static_binding(value),
+        ExprKind::StaticMethodCall { method, .. } => php_symbol_key(method) == "bind",
+        ExprKind::MethodCall { method, .. } => php_symbol_key(method) == "bindto",
+        _ => false,
+    }
 }
 
 /// Recognizes the parser's internal `call_user_func([$object, $method], ...)`

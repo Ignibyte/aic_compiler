@@ -792,6 +792,28 @@ echo $s, $is[0], $a[1], $h["k"], "\n";
     );
 }
 
+/// Regression test for #2283: a trailing comma after a multi-line condition list
+/// (`'task', 'round', => …`), after a single condition (`'c', => …`) and after `default`
+/// (`default, => …`) compiles and dispatches every arm, as PHP 8 does.
+#[test]
+fn test_match_arm_condition_list_trailing_comma() {
+    let out = compile_and_run(
+        r#"<?php
+function shape(string $s): string {
+    return match ($s) {
+        'task',
+        'round',
+            => 'rect',
+        'c', => 'circle',
+        default, => 'none',
+    };
+}
+echo shape('task'), '|', shape('round'), '|', shape('c'), '|', shape('z');
+"#,
+    );
+    assert_eq!(out, "rect|rect|circle|none");
+}
+
 /// A `match (true)` arm guarded by `$v instanceof A` reads `$v` as `A`, so a
 /// property that only `A` declares is read from `A` instead of the declared
 /// `A|B` union. Before the fix the arm's inference failed silently and the

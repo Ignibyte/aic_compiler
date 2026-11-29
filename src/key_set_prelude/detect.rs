@@ -339,6 +339,8 @@ fn expr_refs_hash(expr: &Expr) -> bool {
         // before hash detection runs, so it should never reach here. Recurse into the
         // path expression defensively to keep detection exhaustive and correct.
         ExprKind::IncludeValue { path, .. } => expr_refs_hash(path),
+        ExprKind::Runtime(runtime) => runtime.exprs().any(expr_refs_hash),
+        ExprKind::Reference(inner) => expr_refs_hash(inner),
     }
 }
 
@@ -352,6 +354,8 @@ fn stmt_refs_hash(stmt: &Stmt) -> bool {
         StmtKind::RefAssign { .. }
         | StmtKind::IncludeOnceMark { .. }
         | StmtKind::Break(_)
+        | StmtKind::Goto(_)
+        | StmtKind::GotoLabel(_)
         | StmtKind::Continue(_)
         | StmtKind::NamespaceDecl { .. }
         | StmtKind::FunctionVariantGroup { .. }

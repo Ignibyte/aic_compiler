@@ -56,6 +56,7 @@ pub(super) fn emit_runtime_builtin_invoker_inline(
             owns_string_return: false,
             php_return_status: false,
             defaults: &defaults,
+            scalar_guards: None,
         };
         // Out of line, not spliced into the function that first needed it: see
         // `Emitter::begin_out_of_line` for the branch-range failure that splicing caused.
@@ -79,6 +80,7 @@ pub(super) fn emit_runtime_builtin_invoker_inline(
         owns_string_return: sig.return_type.codegen_repr() == PhpType::Str,
         php_return_status: false,
         defaults: &defaults,
+        scalar_guards: None,
     };
     // Out of line, not spliced into the function that first needed it: see
     // `Emitter::begin_out_of_line` for the branch-range failure that splicing caused.
@@ -113,6 +115,22 @@ pub(super) fn emit_runtime_callable_invoker_in_class(
     php_return_status: bool,
     current_class: Option<&str>,
 ) -> String {
+    emit_runtime_callable_invoker_named(
+        ctx, sig, captures, owns_string_return, php_return_status, current_class, None,
+    )
+}
+
+/// Shared body of the user-callable invoker emitters; `guard_callee` overrides the descriptor
+/// name in scalar-parameter errors.
+fn emit_runtime_callable_invoker_named(
+    ctx: &mut FunctionContext<'_>,
+    sig: &FunctionSig,
+    captures: &[(String, PhpType, bool)],
+    owns_string_return: bool,
+    php_return_status: bool,
+    current_class: Option<&str>,
+    guard_callee: Option<&str>,
+) -> String {
     ctx.shared.callable_argument_normalizer |=
         crate::codegen::runtime_callable_invoker::needs_callable_argument_normalizer(sig);
     let defaults = crate::codegen::runtime_callable_invoker::resolve_invoker_defaults(
@@ -120,10 +138,19 @@ pub(super) fn emit_runtime_callable_invoker_in_class(
         current_class,
         sig,
     );
-    if let Some(label) =
-        ctx.shared
-            .runtime_callable_invoker(sig, captures, owns_string_return, php_return_status, &defaults)
-    {
+    // A user callable (the descriptors that report a PHP return status) checks boxed arguments
+    // bound to its declared scalar parameters like a direct call does. The methods of the
+    // internal `ext/uri` prelude classes are exempt, as their direct calls are: PHP coerces a
+    // `null` there with a deprecation. Whether the invoker checks keys its cache entry.
+    let internal_callee = current_class.is_some_and(crate::uri_prelude::is_internal_uri_class);
+    let scalar_guards = invoker_scalar_guards(ctx, sig, php_return_status, guard_callee, internal_callee);
+    // 0: no checks, 1: checks, 2: strict-mode checks only (an internal URI method).
+    let scalar_guarded = scalar_guards.as_ref().map_or(0, |guards| if guards.strict_only { 2 } else { 1 });
+    let guard_callee = scalar_guards.as_ref().and_then(|guards| guards.callee.clone());
+    if let Some(label) = ctx.shared.runtime_callable_invoker(
+        sig, captures, owns_string_return, php_return_status, &defaults, scalar_guarded,
+        guard_callee.as_deref(),
+    ) {
         return label;
     }
     let label = ctx.next_global_label("callable_invoker");
@@ -136,6 +163,7 @@ pub(super) fn emit_runtime_callable_invoker_in_class(
         owns_string_return,
         php_return_status,
         defaults: &defaults,
+        scalar_guards,
     };
     // Out of line, not spliced into the function that first needed it: see
     // `Emitter::begin_out_of_line` for the branch-range failure that splicing caused.
@@ -143,8 +171,43 @@ pub(super) fn emit_runtime_callable_invoker_in_class(
     super::super::runtime_callable_invoker::emit_runtime_callable_invoker(ctx.emitter, ctx.data, &invoker);
     ctx.emitter.end_out_of_line(scope);
     ctx.shared
-        .cache_runtime_callable_invoker(sig, captures, owns_string_return, php_return_status, &defaults, &label);
+        .cache_runtime_callable_invoker(
+            sig, captures, owns_string_return, php_return_status, &defaults, scalar_guarded,
+            guard_callee.as_deref(), &label,
+        );
     label
+}
+
+/// Returns the scalar-parameter checks a user callable's invoker performs, emitting the shared
+/// numeric helpers the first time an `int`/`float` parameter needs them.
+///
+/// Builtin and extern descriptors (`php_return_status == false`) never check: PHP only
+/// deprecates `null` for builtins, and externs bind through the C ABI.
+fn invoker_scalar_guards(
+    ctx: &mut FunctionContext<'_>,
+    sig: &FunctionSig,
+    php_return_status: bool,
+    callee: Option<&str>,
+    strict_only: bool,
+) -> Option<crate::codegen::runtime_callable_invoker::InvokerScalarGuards> {
+    if !php_return_status {
+        return None;
+    }
+    let guarded = (0..sig.params.len())
+        .filter_map(|index| crate::types::param_binding::runtime_scalar_guard_param(sig, index))
+        .collect::<Vec<_>>();
+    if guarded.is_empty() {
+        return None;
+    }
+    if !strict_only && guarded.iter().any(|ty| matches!(ty, PhpType::Int | PhpType::Float)) {
+        super::scalar_param_guard::emit_invoker_numeric_param_helpers(ctx);
+    }
+    Some(crate::codegen::runtime_callable_invoker::InvokerScalarGuards {
+        stringable: super::objects::classify_named_target(ctx, "Stringable"),
+        eval_bridge: ctx.module.required_runtime_features.eval_bridge,
+        callee: callee.map(str::to_string),
+        strict_only,
+    })
 }
 
 /// Emits a synthetic EIR builtin wrapper so callable descriptors can use the PHP ABI.
@@ -165,6 +228,17 @@ pub(in crate::codegen) fn emit_runtime_builtin_wrapper_inline(
 /// Returns the registry/runtime-descriptor ABI used by builtin callable wrappers.
 pub(in crate::codegen) fn runtime_builtin_wrapper_sig(name: &str, sig: &FunctionSig) -> FunctionSig {
     let mut sig = sig.clone();
+    // `array_rand` forwards to a prelude helper whose first parameter is `mixed`: the helper
+    // validates the array and raises PHP's TypeError, so the wrapper must hand it a boxed
+    // value instead of assuming the descriptor already bound an array.
+    if crate::names::php_symbol_key(name.trim_start_matches('\\')) == "array_rand" {
+        if let Some((_, ty)) = sig.params.first_mut() {
+            *ty = PhpType::Mixed;
+        }
+        if let Some(ty) = sig.param_type_exprs.first_mut() {
+            *ty = None;
+        }
+    }
     if let Some(def) = crate::builtins::registry::lookup(name) {
         if let crate::builtins::semantics::BuiltinRuntimeFunctions::One(runtime_fn) =
             def.spec.semantics.runtime_functions
@@ -225,7 +299,7 @@ fn emit_runtime_call_wrapper_inline(
             ctx.shared.cache_runtime_extern_wrapper(name, sig, &label)
         }
     }
-    let mut wrapper_module = ctx.module.clone();
+    let mut wrapper_module = ctx.shared.take_wrapper_module(ctx.module);
     let wrapper = build_runtime_call_wrapper_function(&mut wrapper_module, &label, name, sig, kind)?;
     ctx.shared.record_generated_runtime_features(&wrapper);
     // Out of line, not spliced into the function that first needed it: see
@@ -243,6 +317,7 @@ fn emit_runtime_call_wrapper_inline(
     // Closed on the error path too: the scope holds the caller's text, and returning early with
     // it would drop everything the caller had emitted so far.
     ctx.emitter.end_out_of_line(scope);
+    ctx.shared.recycle_wrapper_module(wrapper_module);
     emitted?;
     Ok(label)
 }
@@ -369,6 +444,7 @@ fn build_runtime_call_wrapper_function(
             let mut lowering = WrapperBuiltinLoweringContext {
                 builder: &mut builder,
                 data: &mut module.data,
+                functions: &module.functions,
                 strict_php,
             };
             let result = crate::builtins::semantics::lower_registry_call(
@@ -478,6 +554,8 @@ fn wrapper_result_ownership(
 struct WrapperBuiltinLoweringContext<'a, 'f> {
     builder: &'a mut Builder<'f>,
     data: &'a mut crate::ir::DataPool,
+    /// Lowered functions, for the callee signature a generated wrapper call must match.
+    functions: &'a [crate::ir::Function],
     strict_php: bool,
 }
 
@@ -583,26 +661,126 @@ impl crate::builtins::semantics::BuiltinLoweringContext
         )
     }
 
-    /// A synthetic wrapper has no function-name pool to intern a callee into, and no
-    /// registry builtin that composes user calls admits a runtime-selected callable
-    /// (`BuiltinCallablePolicy::StaticOnly`), so this is never reached; it answers a
-    /// null constant rather than a call so a future policy change fails visibly in tests
-    /// instead of emitting an unresolved symbol.
+    /// Emits a direct call to a declared PHP function from the synthetic wrapper body.
+    ///
+    /// A builtin whose semantic lowering composes a prelude helper (`array_rand` forwards to
+    /// `__elephc_array_rand`) can then serve a runtime-selected callable, because the wrapper
+    /// interns the callee name in the module data pool exactly like AST lowering does. The
+    /// callee must be declared in the same module; the registry policy that admits dynamic
+    /// dispatch is what guarantees reachability retained it.
     fn emit_user_call(
         &mut self,
-        _name: &str,
-        _operands: Vec<ValueId>,
+        name: &str,
+        operands: Vec<ValueId>,
         php_type: PhpType,
         span: Option<crate::span::Span>,
     ) -> crate::builtins::semantics::LoweredBuiltinValue {
-        self.emit_value(
-            Op::ConstNull,
-            Vec::new(),
-            None,
+        // A call generated here bypasses the `func_args::desugar` AST rewrite; when the
+        // callee carries the hidden surplus-argument collector, supply an empty one.
+        let mut operands = operands;
+        let callee_sig = self
+            .functions
+            .iter()
+            .find(|function| {
+                crate::names::php_symbol_key(&function.name)
+                    == crate::names::php_symbol_key(name)
+            })
+            .and_then(|function| function.signature.as_ref());
+        let mut collector = None;
+        if callee_sig.is_some_and(crate::func_args::sig_collects_surplus_args) {
+            let array_ty = PhpType::Array(Box::new(PhpType::Mixed));
+            let empty = self.emit_value(
+                Op::ArrayNew,
+                Vec::new(),
+                Some(Immediate::Capacity(0)),
+                array_ty,
+                Op::ArrayNew.default_effects(),
+                span,
+            );
+            if callee_sig.is_some_and(crate::func_args::sig_collects_optional_arg_count) {
+                let count = self.emit_value(
+                    Op::ConstI64,
+                    Vec::new(),
+                    Some(Immediate::I64(operands.len() as i64)),
+                    PhpType::Int,
+                    Op::ConstI64.default_effects(),
+                    span,
+                );
+                let boxed = self.emit_value(
+                    Op::MixedBox,
+                    vec![count.value],
+                    None,
+                    PhpType::Mixed,
+                    Op::MixedBox.default_effects(),
+                    span,
+                );
+                self.emit_void(
+                    Op::ArrayPush,
+                    vec![empty.value, boxed.value],
+                    None,
+                    Op::ArrayPush.default_effects(),
+                    span,
+                );
+                self.emit_void(
+                    Op::Release,
+                    vec![boxed.value],
+                    None,
+                    Op::Release.default_effects(),
+                    span,
+                );
+            }
+            // The helper can throw (array_rand's ValueError/TypeError). Register the collector
+            // with the exception guard chain so a caught failure releases it; the normal path
+            // unguards and releases it below.
+            let anchor = self.emit_value(
+                Op::ConstI64,
+                Vec::new(),
+                Some(Immediate::I64(0)),
+                PhpType::Int,
+                Op::ConstI64.default_effects(),
+                span,
+            );
+            let guard = self.emit_value(
+                Op::RuntimeCall,
+                vec![empty.value, anchor.value],
+                Some(Immediate::RuntimeCall(
+                    crate::ir::RuntimeCallTarget::ExceptionGuardOwned,
+                )),
+                PhpType::Int,
+                crate::ir::Effects::WRITES_GLOBAL,
+                span,
+            );
+            collector = Some((empty.value, guard.value));
+            operands.push(empty.value);
+        }
+        let data = self.data.intern_function_name(name);
+        let result = self.emit_value(
+            Op::Call,
+            operands,
+            Some(Immediate::Data(data)),
             php_type,
-            Op::ConstNull.default_effects(),
+            Op::Call.default_effects(),
             span,
-        )
+        );
+        if let Some((collector, guard)) = collector {
+            self.emit_void(
+                Op::RuntimeCall,
+                vec![guard],
+                Some(Immediate::RuntimeCall(
+                    crate::ir::RuntimeCallTarget::ExceptionUnguardOwned,
+                )),
+                crate::ir::Effects::WRITES_GLOBAL,
+                span,
+            );
+            self.emit_void(
+                Op::Release,
+                vec![collector],
+                None,
+                Op::Release.default_effects(),
+                span,
+            );
+        }
+        result
     }
 
     /// A wrapper's operands are its own parameters, never a caller's locals, so there is

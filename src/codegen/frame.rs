@@ -43,7 +43,9 @@ use super::stack_guard;
 use super::value_placement::{self, ValuePlacement};
 
 mod destructor_cleanup;
+mod return_epilogues;
 mod gc_owners;
+pub(super) mod reference_returns;
 mod web_host_abi;
 pub(super) use destructor_cleanup::is_destructor;
 pub(super) use web_host_abi::preserve_host_callee_saved;
@@ -66,18 +68,27 @@ const ITERATOR_STATE_BYTES: usize = 112;
 /// reference never drift.
 pub(super) const WEB_HANDLER_SYMBOL: &str = "_elephc_web_handler";
 
+pub(crate) use crate::codegen_support::apm_init::APM_COLLECTOR_SYMBOL;
+use crate::codegen_support::apm_init::{emit_apm_init_call, emit_event_active_slot, emit_probe_io_slots};
+
 /// Complete fixed frame layout for spill slots, addressable locals, and the
 /// callee-saved registers the register allocator decided to use.
 pub(super) struct FrameLayout {
     pub(super) value_placement: ValuePlacement,
     pub(super) local_offsets: HashMap<LocalSlotId, usize>,
     pub(super) numeric_cell_offsets: HashMap<ValueId, usize>,
+    /// Frame cells a runtime-typed `min()`/`max()` selection fills when a number wins.
+    pub(super) guarded_cell_offsets: HashMap<ValueId, usize>,
     pub(super) numeric_seed_offsets: HashMap<LocalSlotId, usize>,
     pub(super) numeric_local_slots: HashSet<LocalSlotId>,
+    /// Numeric locals whose every writer uses physically selected frame storage.
+    pub(super) numeric_frame_only_slots: HashSet<LocalSlotId>,
     pub(super) numeric_values: HashSet<ValueId>,
     pub(super) ref_cell_state_offsets: HashMap<LocalSlotId, usize>,
     pub(super) try_handler_offsets: HashMap<i64, usize>,
     pub(super) exception_guard_offsets: HashMap<ValueId, usize>,
+    pub(super) return_owner_guard_offsets: HashMap<LocalSlotId, usize>,
+    pub(super) return_cleanup_skip_offset: Option<usize>,
     pub(super) concat_base_offset: usize,
     pub(super) exception_activation_offset: Option<usize>,
     pub(super) exception_cleanup_activation: bool,
@@ -150,6 +161,14 @@ pub(super) fn layout_for_function(
         offset += 24;
         numeric_seed_offsets.insert(slot, offset);
     }
+    let mut guarded_cell_offsets = HashMap::new();
+    for value in numeric.guarded {
+        offset += 24;
+        guarded_cell_offsets.insert(value, offset);
+    }
+    let numeric_frame_only_slots = super::stack_numeric::frame_only_locals(
+        function, &numeric.locals, &numeric_cell_offsets, &numeric_seed_offsets,
+    );
     let mut ref_cell_state_offsets = HashMap::new();
     let mut ref_cell_slots = local_analysis.ref_cell_slots().collect::<Vec<_>>();
     ref_cell_slots.sort_by_key(|slot| slot.as_raw());
@@ -168,6 +187,17 @@ pub(super) fn layout_for_function(
             let token = inst.result.expect("owned-value guard produces its stack token");
             offset += EXCEPTION_GUARD_SLOT_SIZE;
             exception_guard_offsets.insert(token, offset);
+        }
+    }
+    let guarded_slots = function.instructions.iter().filter_map(|inst| {
+        if inst.op != Op::PushCallOperandOwner { return None; }
+        match inst.immediate { Some(Immediate::LocalSlot(slot)) => Some(slot), _ => None }
+    }).collect::<HashSet<_>>();
+    let mut return_owner_guard_offsets = HashMap::new();
+    for local in &function.locals {
+        if local.kind == LocalKind::ReturnRefCell && guarded_slots.contains(&local.id) {
+            offset += abi::CALL_OPERAND_OWNER_RECORD_BYTES;
+            return_owner_guard_offsets.insert(local.id, offset);
         }
     }
     let mut callee_saved_offsets = Vec::new();
@@ -200,6 +230,12 @@ pub(super) fn layout_for_function(
     }
     offset += 8;
     let concat_base_offset = offset;
+    let return_cleanup_skip_offset = if function.blocks.iter().filter(|block|
+        matches!(block.terminator, Some(Terminator::Return { .. }))).take(2).count() > 1
+    {
+        offset += 8;
+        Some(offset)
+    } else { None };
     let exception_activation_offset = if exception_activations || backtrace_activations {
         offset += EXCEPTION_ACTIVATION_BYTES;
         Some(offset)
@@ -211,12 +247,16 @@ pub(super) fn layout_for_function(
         value_placement,
         local_offsets,
         numeric_cell_offsets,
+        guarded_cell_offsets,
         numeric_seed_offsets,
         numeric_local_slots: numeric.locals,
+        numeric_frame_only_slots,
         numeric_values: numeric.proven_values,
         ref_cell_state_offsets,
         try_handler_offsets,
         exception_guard_offsets,
+        return_owner_guard_offsets,
+        return_cleanup_skip_offset,
         concat_base_offset,
         exception_activation_offset,
         exception_cleanup_activation: exception_activations,
@@ -336,6 +376,7 @@ fn module_uses_resource_inventory_cleanup(module: &Module) -> bool {
                 _ => return false,
             };
             id.produces_resource_inventory_entry()
+                || matches!(id, crate::ir::RuntimeFnId::StreamFilterRegister | crate::ir::RuntimeFnId::StreamWrapperRegister)
         })
 }
 
@@ -742,7 +783,7 @@ pub(super) fn emit_exception_cleanup_callback(
             ctx.emitter.instruction("str x19, [sp, #8]");                       // preserve the scratch stack-base register
             ctx.emitter.instruction("mov x19, sp");                             // remember the callback stack before cleanup switches frames
             ctx.emitter.instruction("mov x29, x0");                             // select the abandoned PHP frame passed by the unwinder
-            emit_function_local_epilogue_cleanup(ctx, None);
+            emit_function_local_epilogue_cleanup(ctx, None, None);
             ctx.emitter.instruction("mov sp, x19");                             // restore the callback stack after frame-relative cleanup
             ctx.emitter.instruction("ldr x19, [sp, #8]");                       // restore the caller's scratch stack-base register
             ctx.emitter.instruction("ldp x29, x30, [sp, #16]");                 // restore the callback frame chain and return address
@@ -756,7 +797,7 @@ pub(super) fn emit_exception_cleanup_callback(
             ctx.emitter.instruction("sub rsp, 8");                              // keep the callback stack aligned for nested cleanup calls
             ctx.emitter.instruction("mov r12, rbp");                            // remember the callback frame before selecting the PHP frame
             ctx.emitter.instruction("mov rbp, rdi");                            // select the abandoned PHP frame passed by the unwinder
-            emit_function_local_epilogue_cleanup(ctx, None);
+            emit_function_local_epilogue_cleanup(ctx, None, None);
             ctx.emitter.instruction("mov rbp, r12");                            // restore the callback frame after PHP-local cleanup
             ctx.emitter.instruction("lea rsp, [rbp - 8]");                      // discard cleanup-call stack temporaries and padding
             ctx.emitter.instruction("pop r12");                                 // restore the caller's preserved stack-base register
@@ -810,7 +851,9 @@ pub(super) fn emit_main_epilogue(ctx: &mut FunctionContext<'_>) {
     let (static_properties, hosting_tables) =
         super::runtime_metadata::static_properties_hosting_last(ctx.module);
     emit_main_static_property_cleanup(ctx, static_properties);
+    // Collect PHP cycles while eval declarations and hosted extension state are alive.
     emit_shutdown_cycle_collection(ctx.emitter);
+    emit_eval_context_epilogue_cleanup(ctx);
     // Hosted extensions end the request (RSHUTDOWN) after the program's destructors, then their
     // hosting tables release the engine objects (`free_obj` may still use module state), and the
     // exit sequence's hook runs MSHUTDOWN last: php-src's `php_request_shutdown` frees the object
@@ -918,6 +961,12 @@ fn emit_main_static_property_cleanup(ctx: &mut FunctionContext<'_>, properties: 
         let result = abi::int_result_reg(ctx.emitter);
         let scratch = abi::secondary_scratch_reg(ctx.emitter);
         ctx.emitter.comment(&format!("epilogue cleanup static property {symbol}"));
+        if ctx.module.required_runtime_features.native_reference_validation && ty == PhpType::Mixed {
+            abi::emit_symbol_address(ctx.emitter, result, &symbol);
+            abi::emit_unary_cleanup_preserving_exception(ctx.emitter,
+                "__rt_reference_static_mixed_release", result);
+            continue;
+        }
         abi::emit_load_symbol_to_reg(ctx.emitter, result, &symbol, 8);
         abi::emit_load_int_immediate(ctx.emitter, scratch, crate::codegen::UNINITIALIZED_TYPED_PROPERTY_SENTINEL);
         match ctx.emitter.target.arch {
@@ -1185,6 +1234,7 @@ pub(super) fn emit_web_handler_epilogue(ctx: &mut FunctionContext<'_>) {
     ctx.emitter.blank();
     ctx.emitter.comment("web handler epilogue + ret");
     emit_main_local_epilogue_cleanup(ctx);
+    emit_eval_context_epilogue_cleanup(ctx);
     // Per-request local teardown may run PHP destructors, so it belongs inside
     // the request's `{main}` frame just like process-exit teardown does.
     emit_instr_exit(ctx);
@@ -1296,18 +1346,29 @@ pub(super) fn emit_web_entry_stub(
     let handler_reg = abi::int_arg_reg_name(target, 2);
     abi::emit_load_symbol_to_reg(ctx.emitter, argc_reg, "_global_argc", 0);
     abi::emit_load_symbol_to_reg(ctx.emitter, argv_reg, "_global_argv", 0);
+    // The bridge calls these bodies from Rust. On x86_64 it goes through an entry that keeps
+    // the registers Rust expects preserved (`Emitter::sysv_callee_saved_entry`).
+    let mut rust_entries = Vec::new();
+    let mut rust_called = |symbol: String| {
+        if target.arch != Arch::X86_64 {
+            return symbol;
+        }
+        let entry = format!("{}_rust_entry", symbol);
+        rust_entries.push((entry.clone(), symbol));
+        entry
+    };
     let bridge_symbol = if ctx.module.web_application {
         use crate::codegen::data_section::DataWord;
         let callbacks = ctx.data.add_words(vec![
-            DataWord::Symbol(WEB_HANDLER_SYMBOL.to_string()),
-            DataWord::Symbol(crate::names::function_symbol(crate::web_prelude::application::READY)),
-            DataWord::Symbol(crate::names::function_symbol(crate::web_prelude::application::REQUEST)),
-            DataWord::Symbol(crate::names::function_symbol(crate::web_prelude::application::SHUTDOWN)),
+            DataWord::Symbol(rust_called(WEB_HANDLER_SYMBOL.to_string())),
+            DataWord::Symbol(rust_called(crate::names::function_symbol(crate::web_prelude::application::READY))),
+            DataWord::Symbol(rust_called(crate::names::function_symbol(crate::web_prelude::application::REQUEST))),
+            DataWord::Symbol(rust_called(crate::names::function_symbol(crate::web_prelude::application::SHUTDOWN))),
         ]);
         abi::emit_symbol_address(ctx.emitter, handler_reg, &callbacks);
         "elephc_web_run_application"
     } else {
-        abi::emit_symbol_address(ctx.emitter, handler_reg, WEB_HANDLER_SYMBOL);
+        abi::emit_symbol_address(ctx.emitter, handler_reg, &rust_called(WEB_HANDLER_SYMBOL.to_string()));
         isolation.bridge_symbol()
     };
     // The selected entry is a `#[no_mangle] extern "C"` Rust symbol in the bridge
@@ -1316,6 +1377,9 @@ pub(super) fn emit_web_entry_stub(
     let bridge_entry = target.extern_symbol(bridge_symbol);
     abi::emit_call_label(ctx.emitter, &bridge_entry);
     abi::emit_exit_with_result_reg(ctx.emitter);
+    for (entry, body) in rust_entries {
+        ctx.emitter.sysv_callee_saved_entry(&entry, &body);
+    }
     if ctx.module.web_application {
         crate::codegen::lower_inst::builtins::io::emit_application_stream_closer(ctx);
     }
@@ -1364,7 +1428,6 @@ fn emit_main_local_epilogue_cleanup(ctx: &mut FunctionContext<'_>) {
         emit_owned_local_cleanup(ctx, slot, offset, &ty);
     }
     emit_eval_scope_epilogue_cleanup(ctx);
-    emit_eval_context_epilogue_cleanup(ctx);
 }
 
 /// Returns main local slots that receive owned refcounted values through `StoreLocal`.
@@ -1453,7 +1516,7 @@ fn initialize_ref_cell_state_slots(ctx: &mut FunctionContext<'_>) {
 /// Releases hidden ref-cell owner slots that still hold fallback cells at exit.
 fn emit_ref_cell_owner_epilogue_cleanup(ctx: &mut FunctionContext<'_>) {
     let owners = ref_cell_owner_locals(ctx);
-    emit_ref_cell_owner_epilogue_cleanup_for(ctx, owners);
+    emit_ref_cell_owner_epilogue_cleanup_for(ctx, owners, None, None);
 }
 
 /// Releases live foreach-by-reference aliases recorded in local representation words.
@@ -1476,16 +1539,22 @@ fn emit_hash_entry_ref_epilogue_cleanup(ctx: &mut FunctionContext<'_>) {
 fn emit_ref_cell_owner_epilogue_cleanup_for(
     ctx: &mut FunctionContext<'_>,
     owners: Vec<(String, LocalSlotId, PhpType, usize)>,
+    transferred_owner: Option<LocalSlotId>,
+    runtime_return_slot: Option<usize>,
 ) {
     for (name, slot, ty, offset) in owners {
-        if !ctx.unwinding_cleanup
+        if !ctx.unwinding_cleanup && Some(slot) == transferred_owner
             && ctx.function.locals[slot.as_raw() as usize].kind == LocalKind::ReturnRefCell
         {
             continue;
         }
+        let done = if ctx.function.locals[slot.as_raw() as usize].kind == LocalKind::ReturnRefCell {
+            return_epilogues::emit_transfer_guard(ctx, slot, runtime_return_slot)
+        } else { None };
         ctx.emitter
             .comment(&format!("epilogue cleanup ref-cell owner ${}", name));
         emit_ref_cell_owner_cleanup(ctx, offset, &ty);
+        if let Some(done) = done { ctx.emitter.label(&done); }
     }
 }
 
@@ -1727,6 +1796,7 @@ fn zero_initialize_function_cleanup_locals(ctx: &mut FunctionContext<'_>) {
 fn emit_function_local_epilogue_cleanup(
     ctx: &mut FunctionContext<'_>,
     skip_return_slot: Option<LocalSlotId>,
+    runtime_return_slot: Option<usize>,
 ) {
     if ctx.exception_activation_offset.is_some() && is_destructor(ctx.function) {
         destructor_cleanup::emit_call(ctx);
@@ -1763,10 +1833,12 @@ fn emit_function_local_epilogue_cleanup(
         push_return_value(ctx, &return_ty);
     }
     emit_hash_entry_ref_epilogue_cleanup(ctx);
-    emit_ref_cell_owner_epilogue_cleanup_for(ctx, ref_cell_owners);
+    emit_ref_cell_owner_epilogue_cleanup_for(ctx, ref_cell_owners, skip_return_slot, runtime_return_slot);
     for (name, slot, ty, offset) in cleanup_locals {
+        let done = return_epilogues::emit_transfer_guard(ctx, slot, runtime_return_slot);
         ctx.emitter.comment(&format!("epilogue cleanup ${}", name));
         emit_owned_local_cleanup(ctx, slot, offset, &ty);
+        if let Some(done) = done { ctx.emitter.label(&done); }
     }
     for (name, offset) in eval_scopes {
         ctx.emitter.comment(&format!("epilogue cleanup {}", name));
@@ -1860,6 +1932,11 @@ pub(super) fn emit_owned_local_cleanup(
 ) {
     if ctx.numeric_local_slots.contains(&slot) {
         // -- numeric cells have no child that can run a PHP destructor --
+        if ctx.numeric_frame_only_slots.contains(&slot) {
+            // -- every store to this slot publishes storage owned by this frame --
+            abi::emit_store_zero_to_local_slot(ctx.emitter, offset);
+            return;
+        }
         let result = abi::int_result_reg(ctx.emitter);
         abi::load_at_offset(ctx.emitter, result, offset);
         let done = ctx.next_label("numeric_local_cleanup_done");
@@ -2161,22 +2238,65 @@ fn pop_return_value(ctx: &mut FunctionContext<'_>, ty: &PhpType) {
 /// which installs the SIGPROF handler and arms the profiling timer. Inert
 /// unless the probe symbol table was built (i.e. `--probe`).
 fn emit_probe_init(ctx: &mut FunctionContext<'_>) {
-    let Some((table_label, count)) = ctx.shared.probe_table.clone() else {
-        return;
-    };
-    ctx.emitter.comment("probe: install SIGPROF sampler (--probe)");
     let target = ctx.emitter.target;
-    let table_arg = abi::int_arg_reg_name(target, 0);
-    let count_arg = abi::int_arg_reg_name(target, 1);
-    let key_arg = abi::int_arg_reg_name(target, 2);
-    abi::emit_symbol_address(ctx.emitter, table_arg, &table_label);
-    abi::emit_load_int_immediate(ctx.emitter, count_arg, count as i64);
-    let key_symbol = target.extern_symbol("elephc_probe_build_key");
-    abi::emit_symbol_address(ctx.emitter, key_arg, &key_symbol);
-    // `elephc_probe_init` is a `#[no_mangle] extern "C"` Rust symbol in the probe
-    // staticlib; resolve its platform C-ABI mangling like the web bridge entry.
-    let entry = target.extern_symbol("elephc_probe_init");
-    abi::emit_call_label(ctx.emitter, &entry);
+    // The project's include/exclude rules reach the probe before anything can count, and
+    // so does where it reads a request's peak memory (the start-up text is baked whenever
+    // the probe is linked).
+    if ctx.shared.apm_rules {
+        crate::codegen_support::apm_init::emit_apm_rules_slot(ctx.emitter);
+        crate::codegen_support::apm_init::emit_heap_peak_slot(ctx.emitter);
+    }
+    if let Some((table_label, count)) = ctx.shared.probe_table.clone() {
+        ctx.emitter.comment("probe: install SIGPROF sampler (--probe)");
+        // The instrumentation's half of an exact capture, for the endpoint:
+        // slots, because a `--with-apm` build links the probe without it.
+        // Published before `elephc_probe_init` starts the endpoint's thread:
+        // an `--exact` ask answered in between was told the binary carries no
+        // profiler (review).
+        let scratch = abi::int_arg_reg_name(target, 0);
+        for (index, capture) in [
+            "elephc_instr_capture_arm",
+            "elephc_instr_capture_take",
+            "elephc_instr_capture_cancel",
+            "elephc_instr_capture_blocked_by",
+        ]
+        .iter()
+        .enumerate()
+        {
+            abi::emit_symbol_address(ctx.emitter, scratch, &target.extern_symbol(capture));
+            abi::emit_store_reg_to_symbol(
+                ctx.emitter,
+                scratch,
+                &target.extern_symbol("elephc_probe_instr_capture"),
+                index * 8,
+            );
+        }
+        let table_arg = abi::int_arg_reg_name(target, 0);
+        let count_arg = abi::int_arg_reg_name(target, 1);
+        let key_arg = abi::int_arg_reg_name(target, 2);
+        abi::emit_symbol_address(ctx.emitter, table_arg, &table_label);
+        abi::emit_load_int_immediate(ctx.emitter, count_arg, count as i64);
+        let key_symbol = target.extern_symbol("elephc_probe_build_key");
+        abi::emit_symbol_address(ctx.emitter, key_arg, &key_symbol);
+        // `elephc_probe_init` is a `#[no_mangle] extern "C"` Rust symbol in the probe
+        // staticlib; resolve its platform C-ABI mangling like the web bridge entry.
+        let entry = target.extern_symbol("elephc_probe_init");
+        abi::emit_call_label(ctx.emitter, &entry);
+        // `--apm-collector` with the profiler: the counters go out too.
+        if ctx.shared.apm_collector {
+            emit_apm_init_call(ctx.emitter, true, false);
+        }
+    } else if ctx.shared.apm_only {
+        emit_apm_init_call(ctx.emitter, ctx.shared.apm_collector, false);
+    } else {
+        return;
+    }
+    // A script that sends its counters counts its whole run, as `monitor`
+    // counts a run it launched; the exit hook closes it with the exit status
+    // (review). A `--web` service's run is its lifetime, not a transaction.
+    if ctx.shared.apm_collector && !ctx.web {
+        abi::emit_call_label(ctx.emitter, &target.extern_symbol("elephc_probe_run_begin"));
+    }
     // Publish the route-tagging entry into the core runtime's `_elephc_probe_route_fn`
     // slot so the --web bridge can call it without a dlsym or a compile-time coupling.
     // This reference also keeps `elephc_probe_set_route` from being dead-stripped (it is
@@ -2198,25 +2318,93 @@ fn emit_probe_init(ctx: &mut FunctionContext<'_>) {
         &target.extern_symbol("elephc_probe_verify_fn"),
         0,
     );
-    // Claim the I/O event slots the PDO bridge calls through, so a `--probe`
-    // binary reports exact DB query counts and DB-driver wait per route. Those events are
-    // not sampled — a driver call fires exactly one — and they cost an atomic
-    // increment paid only when a query happens, so unlike per-call
-    // instrumentation this is affordable in production.
-    //
-    // `--instrument` wins when both are linked: it attributes the same events per
-    // FUNCTION through its shadow stack, which strictly refines per-route. Two
-    // writers to one slot would otherwise leave the winner to emission order.
+    // Publish the transaction-monitoring entries (`--apm`): the --web master
+    // enables counting through the first, and every request records its status
+    // and wall time through the second.
+    let apm_enable = target.extern_symbol("elephc_probe_apm_enable");
+    abi::emit_symbol_address(ctx.emitter, scratch, &apm_enable);
+    abi::emit_store_reg_to_symbol(
+        ctx.emitter,
+        scratch,
+        &target.extern_symbol("elephc_probe_apm_fn"),
+        0,
+    );
+    let note_transaction = target.extern_symbol("elephc_probe_note_transaction");
+    abi::emit_symbol_address(ctx.emitter, scratch, &note_transaction);
+    abi::emit_store_reg_to_symbol(
+        ctx.emitter,
+        scratch,
+        &target.extern_symbol("elephc_probe_txn_fn"),
+        0,
+    );
+    let reap = target.extern_symbol("elephc_probe_reap");
+    abi::emit_symbol_address(ctx.emitter, scratch, &reap);
+    abi::emit_store_reg_to_symbol(
+        ctx.emitter,
+        scratch,
+        &target.extern_symbol("elephc_probe_reap_fn"),
+        0,
+    );
+    let settle = target.extern_symbol("elephc_probe_settle_request");
+    abi::emit_symbol_address(ctx.emitter, scratch, &settle);
+    abi::emit_store_reg_to_symbol(
+        ctx.emitter,
+        scratch,
+        &target.extern_symbol("elephc_probe_settle_fn"),
+        0,
+    );
+    let request_begin = target.extern_symbol("elephc_probe_request_begin");
+    abi::emit_symbol_address(ctx.emitter, scratch, &request_begin);
+    abi::emit_store_reg_to_symbol(
+        ctx.emitter,
+        scratch,
+        &target.extern_symbol("elephc_probe_begin_fn"),
+        0,
+    );
+    let request_end = target.extern_symbol("elephc_probe_request_end");
+    abi::emit_symbol_address(ctx.emitter, scratch, &request_end);
+    abi::emit_store_reg_to_symbol(
+        ctx.emitter,
+        scratch,
+        &target.extern_symbol("elephc_probe_end_fn"),
+        0,
+    );
+    let apm_event = target.extern_symbol("elephc_probe_apm_event");
+    abi::emit_symbol_address(ctx.emitter, scratch, &apm_event);
+    abi::emit_store_reg_to_symbol(
+        ctx.emitter,
+        scratch,
+        &target.extern_symbol("elephc_probe_apm_event_fn"),
+        0,
+    );
+    // And each web request's trace context, which the exact runtime's trace hook hands
+    // on in a combined build, where it owns the bridge's slot (review).
+    abi::emit_symbol_address(ctx.emitter, scratch, &target.extern_symbol("elephc_probe_trace_begin"));
+    abi::emit_store_reg_to_symbol(ctx.emitter, scratch, &target.extern_symbol("elephc_probe_trace_fn"), 0);
+    // Whether the bridges time their database and network calls is asked
+    // through this slot. Installed in every probe build, the combined one
+    // included, because under --apm the answer is yes from boot: a request's
+    // queries are counted per route whether or not a profile is being taken.
+    emit_event_active_slot(ctx.emitter);
     // A marker `monitor` can find by reading the file, before it runs anything.
     // Detection has to work from OUTSIDE the process — the whole point is to tell
     // a user "this binary cannot be monitored, rebuild it" instead of launching
     // it and reporting an empty profile, which reads as "your program is fast".
     // A named global rather than an anonymous string, so nothing strips it and
     // `strings` shows a human why it is there.
-    ctx.data.add_named_symbol(
-        target.extern_symbol("elephc_monitoring_marker"),
-        b"elephc-monitoring-v1 (built with --with-monitoring)\0",
-    );
+    // A `--with-apm` build carries no profiler, so it says what it is instead:
+    // `monitor` must not promise a profile it cannot take.
+    if ctx.shared.apm_only {
+        ctx.data.add_named_symbol(
+            target.extern_symbol("elephc_apm_marker"),
+            b"elephc-apm-v1 (built with --with-apm)\0",
+        );
+    } else {
+        ctx.data.add_named_symbol(
+            target.extern_symbol("elephc_monitoring_marker"),
+            b"elephc-monitoring-v1 (built with --with-monitoring)\0",
+        );
+    }
     // Hand the sampler the address of the allocation counter, so it can attribute
     // allocation deltas to the stack it samples — the same shape as Go's heap
     // profile. A pointer rather than the symbol, so `_gc_allocs` stays a name only
@@ -2229,50 +2417,10 @@ fn emit_probe_init(ctx: &mut FunctionContext<'_>) {
         0,
     );
     if !ctx.shared.instrument.is_on() {
-        // Let bridges ask whether the probe's shared event window is active.
-        // Unlike the exact-capture word, this observes remote asks in workers.
-        let event_active = target.extern_symbol("elephc_probe_event_active");
-        abi::emit_symbol_address(ctx.emitter, scratch, &event_active);
-        abi::emit_store_reg_to_symbol(
-            ctx.emitter,
-            scratch,
-            &target.extern_symbol("elephc_monitor_event_active_fn"),
-            0,
-        );
-        let note_io = target.extern_symbol("elephc_probe_note_io");
-        abi::emit_symbol_address(ctx.emitter, scratch, &note_io);
-        abi::emit_store_reg_to_symbol(
-            ctx.emitter,
-            scratch,
-            &target.extern_symbol("elephc_instr_io_fn"),
-            0,
-        );
-        let note_wait = target.extern_symbol("elephc_probe_note_wait");
-        abi::emit_symbol_address(ctx.emitter, scratch, &note_wait);
-        abi::emit_store_reg_to_symbol(
-            ctx.emitter,
-            scratch,
-            &target.extern_symbol("elephc_instr_wait_fn"),
-            0,
-        );
-        let note_network = target.extern_symbol("elephc_probe_note_network");
-        abi::emit_symbol_address(ctx.emitter, scratch, &note_network);
-        abi::emit_store_reg_to_symbol(
-            ctx.emitter,
-            scratch,
-            &target.extern_symbol("elephc_instr_network_fn"),
-            0,
-        );
-        let note_network_wait = target.extern_symbol("elephc_probe_note_network_wait");
-        abi::emit_symbol_address(ctx.emitter, scratch, &note_network_wait);
-        abi::emit_store_reg_to_symbol(
-            ctx.emitter,
-            scratch,
-            &target.extern_symbol("elephc_instr_network_wait_fn"),
-            0,
-        );
+        emit_probe_io_slots(ctx.emitter);
     }
 }
+
 
 /// Emits the `--probe` exit dump call at main's epilogue: disarms the timer and
 /// writes the folded profile to stderr. Placed like the gc-stats dump.
@@ -2286,8 +2434,8 @@ fn emit_probe_dump(ctx: &mut FunctionContext<'_>) {
 }
 
 /// Emits the `--instrument` name table and the `elephc_instr_init` call in main's
-/// prologue (and the `--web` entry stub). The table is `(name_ptr, name_len)`
-/// pairs in function-id order — the registry the per-function prologues built as
+/// prologue (and the `--web` entry stub). The table is `(name_ptr, name_len,
+/// location_ptr, location_len)` quads in function-id order — the registry the per-function prologues built as
 /// they were emitted. Main is emitted last, so the registry is complete here.
 /// Inert unless `--instrument`.
 fn emit_instr_init(ctx: &mut FunctionContext<'_>) {
@@ -2298,11 +2446,18 @@ fn emit_instr_init(ctx: &mut FunctionContext<'_>) {
     if names.is_empty() {
         return;
     }
-    let mut words = Vec::with_capacity(names.len() * 2);
-    for name in &names {
+    let locations = ctx.shared.instr_locations().to_vec();
+    // Four words per function: its name, then where it is declared (`path:line`,
+    // empty when unknown), each as a pointer and a length.
+    let mut words = Vec::with_capacity(names.len() * 4);
+    for (index, name) in names.iter().enumerate() {
         let (name_label, name_len) = ctx.data.add_string(name.as_bytes());
         words.push(DataWord::Symbol(name_label));
         words.push(DataWord::U64(name_len as u64));
+        let location = locations.get(index).map(String::as_str).unwrap_or("");
+        let (location_label, location_len) = ctx.data.add_string(location.as_bytes());
+        words.push(DataWord::Symbol(location_label));
+        words.push(DataWord::U64(location_len as u64));
     }
     let table_label = ctx.data.add_words(words);
     ctx.emitter
@@ -2314,6 +2469,18 @@ fn emit_instr_init(ctx: &mut FunctionContext<'_>) {
     abi::emit_load_int_immediate(ctx.emitter, count_arg, names.len() as i64);
     let entry = target.extern_symbol("elephc_instr_init");
     abi::emit_call_label(ctx.emitter, &entry);
+    // Hand the instrumentation the address of the live-heap byte counter
+    // (`_gc_live`, what memory_get_usage() returns), so each call it records on
+    // the timeline carries the heap's size when it ended. An address rather
+    // than the symbol, the same way the sampler gets `_gc_allocs`.
+    let live_scratch = abi::int_arg_reg_name(target, 0);
+    abi::emit_symbol_address(ctx.emitter, live_scratch, "_gc_live");
+    abi::emit_store_reg_to_symbol(
+        ctx.emitter,
+        live_scratch,
+        &target.extern_symbol("elephc_instr_live_ptr"),
+        0,
+    );
     // Publish elephc_instr_io into the runtime slot so I/O builtins (PDO
     // queries) can count operations per function without a compile-time coupling
     // to the instrument crate. The slot stays zero in non-instrument binaries.
@@ -2433,8 +2600,31 @@ fn emit_instr_enter(ctx: &mut FunctionContext<'_>) {
         return;
     }
     let id = ctx.shared.register_instr(ctx.function.display_name().to_owned());
+    if let Some(location) = function_declaration_location(ctx) {
+        ctx.shared.note_instr_location(id, location);
+    }
     ctx.instr_id = Some(id);
     emit_registered_instr_enter(ctx);
+}
+
+/// Where the function being emitted is declared, as `path:line`: the file and
+/// first line of its own source instructions. The profile uses it to say which
+/// file a query came from. `None` for a body with no source span (synthetic).
+fn function_declaration_location(ctx: &FunctionContext<'_>) -> Option<String> {
+    let span = ctx
+        .function
+        .instructions
+        .iter()
+        .filter_map(|inst| inst.span)
+        .filter(|span| span.is_from_source() && span.line > 0)
+        .min_by_key(|span| span.line)?;
+    let path = ctx
+        .module
+        .source_paths
+        .get(&span.source_id())
+        .cloned()
+        .or_else(|| ctx.module.source_path.clone())?;
+    Some(format!("{path}:{}", span.line))
 }
 
 /// Emits the `--instrument` exit hook for one return path. Preserves the return
@@ -2693,25 +2883,7 @@ pub(super) fn emit_function_return_epilogue(
     skip_return_slot: Option<LocalSlotId>,
     return_ownership: super::return_ownership::ReturnOwnershipStatus,
 ) {
-    emit_function_local_epilogue_cleanup(ctx, skip_return_slot);
-    for local in &ctx.function.locals {
-        if local.kind == LocalKind::ReturnRefCell {
-            let offset = ctx.local_offset(local.id).expect("return cell owner has frame storage");
-            abi::emit_store_zero_to_local_slot(ctx.emitter, offset);
-        }
-    }
-    emit_exception_activation_pop(ctx);
-    emit_callee_saved_restores(ctx);
-    match return_ownership {
-        super::return_ownership::ReturnOwnershipStatus::Static(owned) => {
-            super::return_ownership::emit_status(ctx.emitter, owned);
-        }
-        super::return_ownership::ReturnOwnershipStatus::Dynamic(offset) => {
-            super::return_ownership::emit_load_status(ctx.emitter, offset);
-        }
-    }
-    abi::emit_frame_restore(ctx.emitter, ctx.frame_size);
-    abi::emit_return(ctx.emitter);
+    return_epilogues::emit(ctx, skip_return_slot, return_ownership);
 }
 
 /// Emits the shared epilogue for a direct-callable user function.
@@ -2724,7 +2896,7 @@ pub(super) fn emit_function_epilogue(ctx: &mut FunctionContext<'_>) {
         .clone()
         .expect("codegen bug: user function has no epilogue label");
     ctx.emitter.label(&label);
-    emit_function_local_epilogue_cleanup(ctx, None);
+    emit_function_local_epilogue_cleanup(ctx, None, None);
     emit_exception_activation_pop(ctx);
     emit_callee_saved_restores(ctx);
     super::return_ownership::emit_status(ctx.emitter, true);
@@ -2755,6 +2927,8 @@ fn store_argc_local_if_present(ctx: &mut FunctionContext<'_>) {
     let result_reg = abi::int_result_reg(ctx.emitter);
     abi::emit_load_symbol_to_reg(ctx.emitter, result_reg, "_global_argc", 0);
     if matches!(argc_ty, PhpType::Mixed | PhpType::Union(_)) {
+        // This implicit heap writer is absent from the EIR StoreLocal proof.
+        ctx.numeric_frame_only_slots.remove(&argc_slot);
         emit_box_current_value_as_mixed(ctx.emitter, &PhpType::Int);
     }
     abi::store_at_offset(ctx.emitter, result_reg, offset);
@@ -2778,6 +2952,8 @@ fn store_argv_local_if_present(ctx: &mut FunctionContext<'_>) {
     ctx.emitter.comment("build $argv array from OS argv");
     abi::emit_call_label(ctx.emitter, "__rt_build_argv");
     if matches!(argv_ty, PhpType::Mixed | PhpType::Union(_)) {
+        // Preserve retirement of the process-owned array box before an EIR overwrite.
+        ctx.numeric_frame_only_slots.remove(&argv_slot);
         crate::codegen_support::emit_box_current_owned_value_as_mixed(ctx.emitter, &array_ty);
     }
     abi::emit_store(ctx.emitter, &argv_ty, offset);

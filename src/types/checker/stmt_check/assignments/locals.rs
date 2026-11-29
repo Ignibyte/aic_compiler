@@ -114,7 +114,18 @@ pub(super) fn check_assign(
     checker: &mut Checker, name: &str, value: &Expr, span: Span,
     env: &mut TypeEnv, stmt_form: bool,
 ) -> Result<(), CompileError> {
-    check_assign_value_type(checker, name, value, span, env, stmt_form).map(|_| ())
+    // A promotable `array<int>` stored into a candidate local stays raw, and the local is then
+    // promotable itself: its element ops dispatch on the heap kind the value may already have.
+    let promotes = checker.prepare_promotable_assignment(name, value, env);
+    check_assign_value_type(checker, name, value, span, env, stmt_form)?;
+    // Judged once the value is checked: a call is known to return a promotable value only now.
+    if promotes
+        && checker.is_promotable_value_expr(value, env)
+        && matches!(env.get(name), Some(PhpType::Array(elem)) if elem.codegen_repr() == PhpType::Int)
+    {
+        checker.record_promotable_array_local(name);
+    }
+    Ok(())
 }
 
 /// Type-checks a simple variable assignment (`$name = value`).
@@ -147,6 +158,8 @@ fn check_assign_value_type(
     // disagree with the lowering (it routes on the index's runtime IR type) and
     // produce a spurious `AssocArray -> Array(Mixed)` backend error.
     checker.foreach_key_locals.remove(name);
+    // The same store ends any proof of the old value (`Checker::proven_local_views`).
+    checker.end_local_proof(name);
 
     // PHP allows compound assignment on an undefined variable (`$x += 1`),
     // treating the undefined variable as null/0 with a warning. The parser
@@ -273,9 +286,13 @@ fn check_assign_value_type(
     let previously_bound = checker.definitely_bound_locals.contains(name);
     // A new ordinary store is measured against the binding, then owns its merge result.
     // It must not inherit a read-only flow view or have a widening overwritten afterwards.
+    // A sibling guard complement can retain nullable storage only in its narrowing origin.
+    let nullable_guard_store = !type_is_definitely_non_null(&ty)
+        && checker.guarded_local_storage_type(&Expr::var(name), env)
+            .is_some_and(Checker::union_contains_void);
     if null_coalesce_default.is_none()
-        && previous_storage.as_ref().is_some_and(|origin|
-            origin.coalesced || !type_is_definitely_non_null(&ty))
+        && (nullable_guard_store || previous_storage.as_ref().is_some_and(|origin|
+            origin.coalesced || !type_is_definitely_non_null(&ty)))
     {
         checker.invalidate_local_flow_narrowing(name, env);
     }
@@ -320,8 +337,9 @@ fn check_assign_value_type(
             if checker.local_flow_read_is_stable(name) {
                 if stored_non_null && env.get(name).is_some_and(Checker::is_raw_non_null_contract) {
                     // Keep a successful fresh-value proof available to later local copies.
-                    // A same-type contract changes no physical representation.
-                    let storage = env.get(name).expect("successful assignment").clone();
+                    // A sibling complement may retain nullable storage only in its guard origin.
+                    let storage = checker.guarded_local_storage_type(&Expr::var(name), env)
+                        .or_else(|| env.get(name)).expect("successful assignment").clone();
                     checker.guarded_union_types.entry(name.to_string())
                         .or_insert(GuardedLocalStorage { ty: storage, coalesced: false });
                 } else if checker.guarded_union_types.get(name)
@@ -331,6 +349,10 @@ fn check_assign_value_type(
                     checker.guarded_union_types.remove(name);
                 }
             }
+            // A plain store proves the stored member the way a coalescing one does below.
+            super::store_narrowing::narrow_local_to_stored_value(
+                checker, name, value, &ty, stored_non_null, env,
+            );
         }
         // The assignment merge protects the slot's contract. A coalescing store also proves
         // the current value's narrower type, without changing boxed parameter storage.
@@ -432,10 +454,38 @@ pub(super) fn check_ref_assign(
             if let Some(class) =
                 crate::types::checker::single_object_class_name(&object_ty)
             {
+                // Native property handlers (SimpleXML's selection path) own undeclared names
+                // through their runtime accessor, so only a plain dynamic property is refused.
+                let native_reference = crate::types::builtin_classes::native_property_method(
+                    &class,
+                    property,
+                    elephc_builtin_contract::ObjectProperty::ReferenceSelect,
+                    &checker.classes,
+                )
+                .is_some();
+                if !native_reference
+                    && checker
+                        .classes
+                        .get(&class)
+                        .is_some_and(|info| info.visible_property_index(property).is_none())
+                {
+                    return Err(CompileError::new(
+                        source.span,
+                        "Reference assignment to a dynamic property is not supported; declare the property on the class",
+                    ));
+                }
                 checker
                     .reference_property_promotions
                     .insert((class, property.clone()));
             }
+            env.insert(target.to_string(), target_ty);
+            checker.active_ref_params.insert(target.to_string());
+            clear_callable_metadata(checker, target);
+            Ok(())
+        }
+        ExprKind::StaticPropertyAccess { .. } => {
+            let target_ty = checker.infer_type(source, env)?;
+            target_has_boxed_ref_provenance = target_ty.codegen_repr() == PhpType::Mixed;
             env.insert(target.to_string(), target_ty);
             checker.active_ref_params.insert(target.to_string());
             clear_callable_metadata(checker, target);
@@ -490,7 +540,45 @@ pub(super) fn check_ref_assign(
                     "Reference assignment to an array element requires an integer or string array key",
                 ));
             }
+            // The alias reads the element's PHP value type, not the container's promoted
+            // storage: boxing an object element into a Mixed cell does not make the reference
+            // itself Mixed, so resolve it before the container promotion below.
             let target_ty = checker.infer_type(source, env)?;
+            // A reference element forces hash storage with boxed Mixed values. Mirror that
+            // promotion in the flow-sensitive type environment so later array builtins see the
+            // same layout the EIR writer installs instead of a stale packed-array type.
+            //
+            // A WeakMap/object receiver stores the reference in its own entry table; promoting
+            // the root array (`$maps[0][$key]`) would turn the array<WeakMap> into a mixed hash
+            // and lose the specialized reference path.
+            let promotes_root_array = !matches!(array_ty.codegen_repr(), PhpType::Object(_));
+            let mut promoted_root = false;
+            let mut root = array;
+            while let ExprKind::ArrayAccess { array, .. } = &root.kind {
+                root = array;
+            }
+            if promotes_root_array {
+                if let ExprKind::Variable(root_name) = &root.kind {
+                    let storage = match env.get(root_name).map(PhpType::codegen_repr) {
+                        Some(PhpType::Array(_)) => Some(PhpType::AssocArray {
+                            key: Box::new(PhpType::Int),
+                            value: Box::new(PhpType::Mixed),
+                        }),
+                        Some(PhpType::AssocArray { key, .. }) => Some(PhpType::AssocArray {
+                            key,
+                            value: Box::new(PhpType::Mixed),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(storage) = storage {
+                        env.insert(root_name.clone(), storage);
+                        promoted_root = true;
+                    }
+                }
+            }
+            // The writer installs a boxed Mixed cell for the promoted element, so the alias
+            // storage is boxed even when the element's PHP value type stays concrete.
+            target_has_boxed_ref_provenance |= promoted_root;
             checker.record_operation_exception_flow(source, env);
             env.insert(target.to_string(), target_ty);
             checker.active_ref_params.insert(target.to_string());
@@ -572,7 +660,7 @@ fn check_ref_assign_variable(
     }
     env.insert(target.to_string(), source_ty.clone());
     checker.active_ref_params.insert(target.to_string());
-    if source_ty == PhpType::Callable || is_callable_array_type(&source_ty) {
+    if source_ty.is_callable_like() || is_callable_array_type(&source_ty) {
         copy_callable_metadata(checker, target, source);
     } else {
         clear_callable_metadata(checker, target);
@@ -646,7 +734,7 @@ pub(super) fn update_callable_assignment_metadata(
     }
     update_callable_array_assignment_metadata(checker, name, callable_source, env)?;
 
-    if *ty == PhpType::Callable {
+    if ty.is_callable_like() {
         if let Some(sig) = checker.resolve_expr_callable_sig(callable_source, env)? {
             checker
                 .closure_return_types
@@ -1509,7 +1597,14 @@ pub(super) fn check_typed_assign(
             return Err(error);
         }
     };
-    if !checker.type_accepts(&declared_ty, &value_ty) {
+    // A runtime-named constructor has no statically known class, so inference keeps its result
+    // as Mixed. The expression still either produces an object or throws before assignment, which
+    // is sufficient for the non-nominal `object` contract. Do not extend this exception to an
+    // arbitrary Mixed value or to a named class, because neither has a runtime nominal guard here.
+    let dynamic_new_satisfies_object =
+        matches!(&declared_ty, PhpType::Object(class) if class.is_empty())
+            && matches!(value.kind, ExprKind::NewDynamic { .. });
+    if !checker.type_accepts(&declared_ty, &value_ty) && !dynamic_new_satisfies_object {
         // The initializer typed successfully but violates the declared type. Poison
         // `$name` as `Mixed` for recovery so later uses do not cascade, then report
         // the initialization mismatch as the one real diagnostic.

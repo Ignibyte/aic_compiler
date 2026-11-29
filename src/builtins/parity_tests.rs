@@ -50,6 +50,11 @@ fn injected_prelude_programs() -> Vec<(&'static str, crate::parser::ast::Program
         ("hash_prelude", crate::hash_prelude::hash_declarations()),
         ("openssl_prelude", crate::openssl_prelude::openssl_declarations()),
         ("core_prelude", crate::core_prelude::core_declarations()),
+        (
+            "parse_str_prelude",
+            crate::parse_str_prelude::parse_str_declarations(&Default::default()),
+        ),
+        ("locale_prelude", crate::locale_prelude::locale_declarations()),
         ("random_prelude", crate::random_prelude::random_declarations()),
         ("tz_prelude", crate::tz_prelude::tz_declarations()),
         (
@@ -61,6 +66,10 @@ fn injected_prelude_programs() -> Vec<(&'static str, crate::parser::ast::Program
             crate::list_id_prelude::list_id_declarations(),
         ),
         (
+            "locale_prelude",
+            crate::locale_prelude::locale_declarations(),
+        ),
+        (
             "pdo_prelude",
             crate::pdo_prelude::build::pdo_declarations(
                 crate::php_version::PhpVersion::default(),
@@ -70,16 +79,29 @@ fn injected_prelude_programs() -> Vec<(&'static str, crate::parser::ast::Program
         ("image_prelude", crate::image_prelude::image_declarations()),
         ("curl_prelude", parsed_curl_prelude()),
         ("xml_prelude", crate::xml_prelude::xml_declarations()),
+        ("simplexml_prelude", crate::simplexml_prelude::declarations()),
+        ("tidy_prelude", crate::tidy_prelude::tidy_declarations()),
+        (
+            "filter_prelude",
+            crate::filter_prelude::filter_declarations(
+                crate::filter_prelude::request::FilterDefault::default(),
+                true,
+                false,
+            ),
+        ),
         ("fileinfo_prelude", crate::fileinfo_prelude::fileinfo_declarations()),
-        ("tokenizer_prelude", crate::tokenizer_prelude::tokenizer_declarations()),
+        ("tokenizer_prelude", crate::tokenizer_prelude::tokenizer_declarations(134_217_728, crate::tokenizer_prelude::IniMemorySource::None)),
+        ("zip_prelude", crate::zip_prelude::zip_declarations()),
         ("testing_prelude", crate::testing_prelude::testing_declarations()),
         (
             "version_prelude",
             crate::version_prelude::version_declarations(
                 &["zend_version", "php_sapi_name", "ini_restore"],
                 crate::web_prelude::PhpVersion::Php85,
+                true,
             ),
         ),
+        ("pcre_prelude", crate::pcre_prelude::pcre_declarations()),
         (
             "opcache_prelude(env)",
             crate::opcache_prelude::env_override_declarations(),
@@ -108,6 +130,7 @@ fn injected_prelude_programs() -> Vec<(&'static str, crate::parser::ast::Program
             crate::web_prelude::build::web_declarations(
                 crate::web_prelude::PhpVersion::Php85,
                 &[],
+                crate::web_prelude::SuperglobalNeeds::ALL,
             ),
         ),
         ("web_prelude(wrap)", vec![crate::web_prelude::web_wrap_stmt()]),
@@ -116,10 +139,12 @@ fn injected_prelude_programs() -> Vec<(&'static str, crate::parser::ast::Program
     // The mysqli prelude is a second bridge surface built as Rust AST like the others; the
     // gate must cover its `__elephc_*` internal-alias discipline too. The shared `elephc_pdo`
     // extern block declares only symbols and calls nothing, and the PDO build above already
-    // carries it, so it needs no separate entry.
+    // carries it, so it needs no separate entry. The NEWEST profile is audited: the mysqli
+    // surface only ever grows (`mysqli_quote_string` is PHP 8.6+), so it declares every
+    // contracted function.
     built.push((
         "mysqli_prelude",
-        crate::mysqli_prelude::build::mysqli_declarations(crate::php_version::PhpVersion::default()),
+        crate::mysqli_prelude::build::mysqli_declarations(crate::php_version::PhpVersion::Php86),
     ));
     built
 }
@@ -144,6 +169,8 @@ fn opcache_api_program() -> crate::parser::ast::Program {
         &[],
         None,
         false,
+        false,
+        &crate::opcache_prelude::AutoloadedFunctions::default(),
         &mut inventory,
     );
     // Keep the injected declarations only: the probe's own call statements are not prelude
@@ -219,16 +246,25 @@ fn catalog_hosted_preludes() -> Vec<(&'static str, String, bool)> {
 
 /// PHP-visible functions a catalog-hosted prelude declares WITHOUT a shared contract,
 /// with the reason each exclusion is correct rather than an oversight.
-const UNCONTRACTED_PRELUDE_DECLARATIONS: &[(&str, &str)] = &[(
-    "curl_file_create",
-    "a plain alias of the CURLFile constructor. It has no `builtin!` binding (the prelude \
-     is the whole implementation) and no `eval_builtin!` home either — inside eval() it \
-     resolves through the native-class fallback, see elephc-magician's \
-     interpreter::builtins::curl module doc. A contract would need an eval binding that \
-     does not exist, or an EvalImplementationPending label that would be false because \
-     eval() can already call it. Consequence, accepted: the PHP comparison page counts \
-     the curl module 34/35 rather than 35/35.",
-)];
+const UNCONTRACTED_PRELUDE_DECLARATIONS: &[(&str, &str)] = &[
+    (
+        "curl_file_create",
+        "a plain alias of the CURLFile constructor. It has no `builtin!` binding (the prelude \
+         is the whole implementation) and no `eval_builtin!` home either — inside eval() it \
+         resolves through the native-class fallback, see elephc-magician's \
+         interpreter::builtins::curl module doc. A contract would need an eval binding that \
+         does not exist, or an EvalImplementationPending label that would be false because \
+         eval() can already call it. Consequence, accepted: the PHP comparison page counts \
+         the curl module 34/35 rather than 35/35.",
+    ),
+    (
+        "ob_tidyhandler",
+        "the output-buffering callback registered by ob_start('ob_tidyhandler'). php-src \
+         exposes it as an output-handler alias, not as a function in ext/tidy's stub, so \
+         the shared builtin catalog has no row for it. The tidy prelude declares it so the \
+         handler string resolves at compile time and eval() sees the same name.",
+    ),
+];
 
 /// Verifies no injected compiler prelude calls a PHP-visible extension builtin.
 ///
@@ -406,8 +442,18 @@ fn prelude_contracts_match_their_injected_signatures() {
             let at = format!("{name}(${}) in {prelude}", param.name);
             assert_eq!(actual.by_ref, param.by_ref, "{at}: by-reference marker");
             assert!(!actual.variadic, "{at}: fixed parameter declared variadic");
+            // Tidy's prelude widens its configuration and encoding parameters to `mixed`
+            // so its explicit adapter can reproduce internal Tidy's weak scalar coercion
+            // and TypeError ordering. The public contract keeps PHP's documented union
+            // types; docs/php/tidy.md records the reflection difference.
+            let tidy_adapter = name.starts_with("tidy_")
+                && matches!(param.name, "config" | "encoding")
+                && actual.php_type == "mixed";
+            // The filter prelude widens every non-`mixed` parameter so its explicit adapter
+            // can reproduce internal filter's weak coercion and TypeError ordering.
+            let filter_adapter = name.starts_with("filter_") && actual.php_type == "mixed";
             assert!(
-                php_type_matches(param.ty, &actual.php_type),
+                tidy_adapter || filter_adapter || php_type_matches(param.ty, &actual.php_type),
                 "{at}: declared type `{}` is not the contract's {:?}",
                 actual.php_type,
                 param.ty

@@ -32,10 +32,16 @@ mod mbstring_exception;
 mod search;
 #[path = "strings/transform.rs"]
 mod transform;
+#[path = "strings/implode_arguments.rs"]
+mod implode_arguments;
 #[path = "strings/implode_boxed.rs"]
 mod implode_boxed;
 #[path = "strings/encoding.rs"]
 mod encoding;
+#[path = "strings/ctype.rs"]
+mod ctype;
+#[path = "strings/setlocale.rs"]
+mod setlocale;
 #[path = "strings/inet.rs"]
 mod inet;
 #[path = "strings/iconv.rs"]
@@ -103,6 +109,8 @@ mod mbstring_http_input;
 mod mbstring_startup;
 #[path = "strings/mbstring_parse_str.rs"]
 mod mbstring_parse_str;
+#[path = "strings/parse_str.rs"]
+mod parse_str;
 #[path = "strings/mbstring_response.rs"]
 mod mbstring_response;
 mod mbstring_output_handler;

@@ -7,9 +7,7 @@
 //!
 //! Key details:
 //! - No `check` hook is needed: `preg_last_error_msg` takes no arguments and always
-//!   returns `Str`. The registry common path enforces arity.
-//! - It reads `_preg_last_error`, which every `preg_*` runtime helper resets on entry.
-
+//!   returns `Str`, PHP's message for the `_preg_last_error` code.
 
 builtin! {
     contract: "preg_last_error_msg",

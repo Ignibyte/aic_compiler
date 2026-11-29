@@ -12,12 +12,30 @@ use crate::errors::CompileError;
 use crate::parser::ast::{BinOp, Expr, ExprKind, NESTED_APPEND_TEMP_PREFIX};
 use crate::span::Span;
 use crate::types::{
-    array_key_contiguity_is_unproven, merge_array_key_types, normalized_array_key_type,
-    nonempty_array_key_forces_hash_storage, static_array_key_forces_hash_storage, PhpType,
-    TypeEnv,
+    array_key_contiguity_is_unproven, merge_array_key_types, nonempty_array_key_forces_hash_storage,
+    nonempty_array_key_stays_in_range, normalized_array_key_type,
+    static_array_key_forces_hash_storage, PhpType, TypeEnv,
 };
 
 use super::super::super::{Checker, GuardedLocalStorage};
+
+/// Records the source local of `$array[$key] = &$source` as a reference-set member.
+///
+/// The element shares the source's managed cell, so the local joins an explicit `=&` group:
+/// later assignments may rebind it to any payload type, and neither side may be killed or
+/// retyped independently of the other. This mirrors what `$target = &$source` records,
+/// because both spellings create the same managed reference cell.
+fn record_reference_element_source(checker: &mut Checker, value: &Expr) {
+    let ExprKind::Reference(inner) = &value.kind else {
+        return;
+    };
+    let ExprKind::Variable(name) = &inner.kind else {
+        return;
+    };
+    checker.record_reference_alias_root(inner);
+    checker.record_ref_assign_alias_root(inner);
+    checker.active_ref_params.insert(name.clone());
+}
 
 /// Validates and updates the type environment for `$array[$index] = $value` assignments.
 ///
@@ -44,6 +62,9 @@ pub(super) fn check_array_assign(
     if !env.contains_key(array) {
         let idx_ty = checker.infer_type_with_assignment_effects(index, env)?;
         let val_ty = checker.infer_type_with_assignment_effects(value, env)?;
+        checker.record_element_value_view(value, &val_ty, env);
+        record_reference_element_source(checker, value);
+        let val_ty = checker.element_storage_type(value, val_ty);
         let key_ty = normalized_array_key_type(index, idx_ty);
         let created = if key_ty == PhpType::Int {
             PhpType::Array(Box::new(val_ty))
@@ -58,6 +79,8 @@ pub(super) fn check_array_assign(
     }
     let idx_ty = checker.infer_type_with_assignment_effects(index, env)?;
     let val_ty = checker.infer_type_with_assignment_effects(value, env)?;
+    checker.record_element_value_view(value, &val_ty, env);
+    record_reference_element_source(checker, value);
     super::locals::update_callable_assignment_metadata(checker, array, value, &val_ty, env)?;
     // The write selects its container after index/RHS effects, which may rebind it.
     let storage = checker.guarded_local_storage_type(&Expr::var(array), env).cloned()
@@ -68,8 +91,16 @@ pub(super) fn check_array_assign(
     let arr_ty = nullable.unwrap_or(current);
     if matches!(arr_ty, PhpType::Array(_) | PhpType::AssocArray { .. }) || arr_ty.is_php_array() { env.insert(array.to_string(), arr_ty.clone()); }
     if arr_ty == PhpType::Str {
+        if matches!(value.kind, ExprKind::Reference(_)) {
+            return Err(CompileError::new(
+                span,
+                "Cannot create references to/from string offsets",
+            ));
+        }
         return check_string_offset_assign(array, index, &idx_ty, value, span);
     }
+    // A boxed, volatile source (a global, a by-reference capture) is stored as the box it is.
+    let val_ty = checker.element_storage_type(value, val_ty);
     if let PhpType::Array(elem_ty) = &arr_ty {
         let normalized_idx_ty = normalized_array_key_type(index, idx_ty.clone());
         // A foreach loop key is a boxed `Mixed` cell at runtime (`Op::IterCurrentKey`)
@@ -96,19 +127,59 @@ pub(super) fn check_array_assign(
         // slot per iteration — so `for ($i = 0; …; $i++) { $a[$i] = … }` keeps packed storage.
         let forces_hash = matches!(normalized_idx_ty, PhpType::Str)
             || (matches!(idx_ty, PhpType::Str) && !index_is_foreach_key)
-            || (!matches!(elem_ty.as_ref(), PhpType::Never)
-                && (nonempty_array_key_forces_hash_storage(index)
-                    || (matches!(normalized_idx_ty, PhpType::Int)
-                        && !index_is_foreach_key
-                        && !checker.index_is_packed_loop_counter(array, index)
-                        && array_key_contiguity_is_unproven(index))))
             || (matches!(elem_ty.as_ref(), PhpType::Never)
                 && (static_array_key_forces_hash_storage(index)
                     || (matches!(normalized_idx_ty, PhpType::Int)
                         && !index_is_foreach_key
                         && !checker.index_is_packed_loop_counter(array, index)
                         && array_key_contiguity_is_unproven(index))));
-        if forces_hash {
+        // The same gap exists past the end of a NON-empty packed array: `$a = [1, 2]; $a[5] = 3;`
+        // zero-filled slots 2..4 where php has `{"0":1,"1":2,"5":3}`, and a negative key cannot
+        // live in packed storage at all. A literal key is decided below (only `0` and `1` are
+        // always in range). A non-literal key the checker cannot bound takes hash storage here
+        // too, and the site is recorded so lowering promotes the packed value it holds there.
+        // Boxed `Mixed` elements are left out: `Op::ArraySetMixedKey` already promotes an
+        // out-of-range integer key at run time. A foreach key or a boxed key (`Mixed`, or the
+        // `int|float` every `$i++` counter carries) keeps the existing runtime-tagged route, which
+        // reaches that same helper, so loop counters need no range proof here. The bare
+        // packed-counter exemption above is not reused: an existing array can shrink under it
+        // (`array_pop($a)` in the body), and its counter is boxed anyway.
+        // A candidate `array<int>` local written under a key nothing bounds stays typed instead:
+        // codegen keeps the packed write for a key in range and promotes the storage to a hash
+        // only when the key really skips a slot, so the loop keeps raw integer slots where
+        // widening to `Array(Mixed)` would box every one of them.
+        let promotable = !forces_hash
+            && checker.promotable_array_write(
+                array, index, elem_ty, &idx_ty, &normalized_idx_ty, index_is_foreach_key, &val_ty,
+            );
+        // A literal key past `1` may skip a slot of any non-empty packed array, and a negative one
+        // never fits packed storage: the static type moves to a hash, unless the local is a
+        // promotable candidate, whose codegen decides at run time whether the key really skips.
+        let forces_hash = forces_hash
+            || (!promotable
+                && !matches!(elem_ty.as_ref(), PhpType::Never)
+                && nonempty_array_key_forces_hash_storage(index));
+        if promotable {
+            checker.record_promotable_array_local(array);
+        }
+        let skips_nonempty_slot = !forces_hash
+            && !promotable
+            && !matches!(elem_ty.as_ref(), PhpType::Never)
+            && elem_ty.codegen_repr() != PhpType::Mixed
+            && matches!(normalized_idx_ty, PhpType::Int)
+            && !index_is_foreach_key
+            && !matches!(idx_ty, PhpType::Mixed | PhpType::Union(_))
+            && !nonempty_array_key_stays_in_range(index);
+        if skips_nonempty_slot {
+            checker
+                .sparse_key_write_sites
+                .entry(span)
+                .or_default()
+                .insert(array.to_string());
+        }
+        if promotable {
+            // The local keeps its `array<int>` storage; nothing in its static type changes.
+        } else if forces_hash || skips_nonempty_slot {
             let merged_key = if matches!(elem_ty.as_ref(), PhpType::Never) {
                 normalized_idx_ty
             } else {
@@ -149,7 +220,7 @@ pub(super) fn check_array_assign(
             // `Mixed != Str` while `merge(Mixed, Str)` is still `Mixed`). Keying on the merge
             // is what keeps a bare `array` declaration writable.
             if merged_ty != **elem_ty {
-                reject_declared_element_widening(checker, array, &arr_ty, &val_ty, span)?;
+                reject_declared_element_widening(checker, array, &arr_ty, value, &val_ty, span)?;
             }
             env.insert(array.to_string(), PhpType::Array(Box::new(merged_ty)));
         }
@@ -173,7 +244,7 @@ pub(super) fn check_array_assign(
         // `array<string, int>` rejects a string value instead of silently widening to
         // `array<string, mixed>` and boxing every slot.
         if merged_value != **existing_value {
-            reject_declared_element_widening(checker, array, &arr_ty, &val_ty, span)?;
+            reject_declared_element_widening(checker, array, &arr_ty, value, &val_ty, span)?;
         }
         env.insert(
             array.to_string(),
@@ -185,7 +256,7 @@ pub(super) fn check_array_assign(
     } else if let PhpType::Buffer(elem_ty) = &arr_ty {
         validate_buffer_element_write(elem_ty, &idx_ty, &val_ty, span)?;
     } else if let PhpType::Object(class_name) = &arr_ty {
-        if !checker.object_type_implements_interface(class_name, "ArrayAccess") {
+        if !checker.object_type_supports_dimensions(class_name) {
             return Err(CompileError::new(
                 span,
                 "Object array assignment requires ArrayAccess",
@@ -379,12 +450,17 @@ pub(super) fn check_nested_array_assign(
             if matches!(array.kind, ExprKind::ArrayAccess { .. })
                 && members.iter().all(|member| matches!(member,
                     PhpType::Bool | PhpType::False | PhpType::Void)) => Ok(()),
+        PhpType::Union(members) if members.iter().all(|member| match member {
+            PhpType::Void => true,
+            PhpType::Object(name) => crate::types::builtin_classes::has_native_dimensions(name, &checker.classes),
+            _ => false,
+        }) => Ok(()),
         PhpType::Str => Err(CompileError::new(
             span,
             "String offset assignment is not supported",
         )),
         PhpType::Object(class_name)
-            if checker.object_type_implements_interface(&class_name, "ArrayAccess") =>
+            if checker.object_type_supports_dimensions(&class_name) =>
         {
             Ok(())
         }
@@ -494,6 +570,7 @@ pub(super) fn check_array_push(
         return Ok(());
     }
     let val_ty = checker.infer_type_with_assignment_effects(value, env)?;
+    checker.record_element_value_view(value, &val_ty, env);
     super::locals::update_callable_assignment_metadata(checker, array, value, &val_ty, env)?;
     // The write selects its container after index/RHS effects, which may rebind it.
     let storage = checker.guarded_local_storage_type(&Expr::var(array), env).cloned()
@@ -507,6 +584,9 @@ pub(super) fn check_array_push(
     if arr_ty == PhpType::Str && !array.starts_with(NESTED_APPEND_TEMP_PREFIX) {
         return Err(CompileError::new(span, "[] operator not supported for strings"));
     }
+    record_array_append_element_type(checker, array, &arr_ty, value, &val_ty, span, env);
+    // A boxed, volatile source (a global, a by-reference capture) is appended as the box it is.
+    let val_ty = checker.element_storage_type(value, val_ty);
     if let PhpType::Array(elem_ty) = &arr_ty {
         if **elem_ty != val_ty {
             let merged_ty = checker
@@ -539,7 +619,7 @@ pub(super) fn check_array_push(
             "buffer<T> does not support push; allocate with buffer_new<T>(len)",
         ));
     } else if let PhpType::Object(class_name) = &arr_ty {
-        if !checker.object_type_implements_interface(class_name, "ArrayAccess") {
+        if !checker.object_type_supports_dimensions(class_name) {
             return Err(CompileError::new(
                 span,
                 "Object array push requires ArrayAccess",
@@ -548,6 +628,36 @@ pub(super) fn check_array_push(
     }
     finish_array_write_view(checker, array, &arr_ty, had_nullable_read, storage.as_ref(), env);
     Ok(())
+}
+
+/// Records an exact append contract without changing existing widening or diagnostics.
+///
+/// Only a stable variable storage type proves a boxed scalar's representation. Narrowed
+/// mixed/nullable views, arbitrary expressions and conflicting authoritative visits do not.
+fn record_array_append_element_type(
+    checker: &mut Checker, array: &str, receiver: &PhpType, value: &Expr,
+    value_ty: &PhpType, span: Span, env: &TypeEnv,
+) {
+    if !span.identifies_a_node() || checker.member_receiver_analysis_scopes.iter().any(|(function, scope)| {
+        function == &checker.current_function
+            && crate::types::loop_storage_scope_is_within(&checker.current_loop_storage_scope, scope)
+    }) { return; }
+    let proof = match (checker.typed_local_names.get(array), receiver, &value.kind) {
+        (Some(PhpType::Array(declared)), PhpType::Array(current), ExprKind::Variable(name))
+            if declared.as_ref() == current.as_ref() && declared.as_ref() == value_ty
+                && matches!(value_ty, PhpType::Int | PhpType::Float | PhpType::Bool | PhpType::Str | PhpType::Callable)
+                && checker.local_flow_read_is_stable(name)
+                && checker.definitely_bound_locals.contains(name)
+                && checker.guarded_local_storage_type(value, env).or_else(|| env.get(name)) == Some(value_ty) =>
+        {
+            Some(value_ty.clone())
+        }
+        _ => None,
+    };
+    let key = (checker.current_loop_storage_scope.clone(), span);
+    checker.array_append_element_types.entry(key)
+        .and_modify(|previous| { if *previous != proof { *previous = None; } })
+        .or_insert(proof);
 }
 
 /// Rejects an element write that would widen a local's DECLARED element type.
@@ -562,6 +672,9 @@ pub(super) fn check_array_push(
 /// `declared` is the whole container type rather than its element, so the diagnostic can name
 /// the form the programmer actually wrote — `array<string, int>`, not `array<int>`.
 ///
+/// `value` is the written expression, consulted only to word the diagnostic of a boxed,
+/// volatile source (see `Checker::element_storage_type`).
+///
 /// Callers must have established that the write genuinely widens; a bare `array` declaration
 /// is `Array(Mixed)` and absorbs every write without changing, so it never reaches here.
 /// Inferred containers are absent from `typed_local_names` and keep widening as before.
@@ -569,11 +682,26 @@ fn reject_declared_element_widening(
     checker: &Checker,
     array: &str,
     declared: &PhpType,
+    value: &Expr,
     val_ty: &PhpType,
     span: Span,
 ) -> Result<(), CompileError> {
     if !checker.typed_local_names.contains_key(array) {
         return Ok(());
+    }
+    // The checked type of a global or by-reference captured local may well match, but its
+    // boxed cell can be rewritten behind this write, so name the variable and the way out
+    // rather than report a `mixed` the programmer never wrote.
+    if let Some(source) = checker.boxed_volatile_element_source(value) {
+        return Err(CompileError::new(
+            span,
+            &format!(
+                "cannot store ${} into ${} declared as {}: a global or by-reference captured \
+                 variable is a boxed cell other code can replace, so cast it to the declared \
+                 element type first",
+                source, array, declared
+            ),
+        ));
     }
     Err(CompileError::new(
         span,

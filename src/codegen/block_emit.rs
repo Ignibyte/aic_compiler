@@ -54,6 +54,47 @@ use super::{CodegenIrError, Result};
 /// The hosted-extension engine's process-exit routine (RSHUTDOWN, then MSHUTDOWN), called by
 /// every exit sequence of a program that declares it.
 const HOSTED_EXIT_HOOK: &str = "elephc_php_ext_exit_hook";
+
+/// The exit hook of a program that both hosts PHP extensions and sends its
+/// transaction counts: runs the one, then the other (`emit_chained_exit_hooks`).
+const CHAINED_EXIT_HOOKS: &str = "__rt_exit_hooks";
+
+/// Emits `__rt_exit_hooks`: the hosted extensions' shutdown, then the APM
+/// flush, each told the exit status the exit sequence passes in the first
+/// argument register. That register's caller-saved, so the status is kept in a
+/// callee-saved one, itself saved and restored: exit sequences stash the code
+/// they exit with there.
+fn emit_chained_exit_hooks(emitter: &mut Emitter, hosted: &str, flush: &str) {
+    emitter.blank();
+    emitter.comment("--- runtime: exit_hooks (hosted extensions, then the apm flush) ---");
+    emitter.label_global(CHAINED_EXIT_HOOKS);
+    match emitter.target.arch {
+        Arch::AArch64 => {
+            emitter.instruction("stp x29, x30, [sp, #-32]!");                   // save frame pointer and return address
+            emitter.instruction("mov x29, sp");                                 // establish the frame pointer
+            emitter.instruction("str x19, [sp, #16]");                          // keep the caller's x19: exit sequences stash their code there
+            emitter.instruction("mov x19, x0");                                 // keep the exit status across the first hook
+            emitter.instruction(&format!("bl {hosted}"));                       // shut the hosted PHP extensions down
+            emitter.instruction("mov x0, x19");                                 // the apm flush is told the exit status
+            emitter.instruction(&format!("bl {flush}"));                        // count what the exit leaves open and send the last counts
+            emitter.instruction("mov x0, x19");                                 // hand the status back as the hooks found it
+            emitter.instruction("ldr x19, [sp, #16]");                          // restore the caller's x19
+            emitter.instruction("ldp x29, x30, [sp], #32");                     // restore frame pointer and return address
+            emitter.instruction("ret");                                         // back to the exit sequence
+        }
+        Arch::X86_64 => {
+            emitter.instruction("push rbx");                                    // keep the caller's rbx and realign the stack for the calls
+            emitter.instruction("mov ebx, edi");                                // keep the exit status across the first hook
+            emitter.instruction(&format!("call {hosted}"));                     // shut the hosted PHP extensions down
+            emitter.instruction("mov edi, ebx");                                // the apm flush is told the exit status
+            emitter.instruction(&format!("call {flush}"));                      // count what the exit leaves open and send the last counts
+            emitter.instruction("mov edi, ebx");                                // hand the status back as the hooks found it
+            emitter.instruction("pop rbx");                                     // restore the caller's rbx
+            emitter.instruction("ret");                                         // back to the exit sequence
+        }
+    }
+}
+
 /// The hosted-extension engine's request shutdown (RSHUTDOWN), called by the `--web` reset after
 /// the previous request's destructors and before its hosting tables are released.
 pub(super) const HOSTED_REQUEST_SHUTDOWN: &str = "elephc_php_ext_request_shutdown";
@@ -117,12 +158,50 @@ pub(super) fn emit_module(
     shared.counters = counters;
     shared.instrument = instrument;
     if probe {
-        let main_symbol = if web {
-            frame::WEB_HANDLER_SYMBOL
+        // `--with-monitoring` carries the instrumentation and the sampler,
+        // which needs the symbol table; `--with-apm` alone counts
+        // transactions and carries neither.
+        if shared.instrument.is_on() {
+            let main_symbol = if web {
+                frame::WEB_HANDLER_SYMBOL
+            } else {
+                emitter.entry_symbol()
+            };
+            shared.probe_table = Some(emit_probe_symbol_table(module, data, main_symbol));
         } else {
-            emitter.entry_symbol()
-        };
-        shared.probe_table = Some(emit_probe_symbol_table(module, data, main_symbol));
+            shared.apm_only = true;
+        }
+        if let Some(rules) = &module.apm_rules {
+            let mut text = rules.as_bytes().to_vec();
+            text.push(0);
+            let symbol = emitter.target.extern_symbol(crate::codegen_support::apm_init::APM_RULES_SYMBOL);
+            data.add_named_symbol(symbol, &text);
+            shared.apm_rules = true;
+        }
+        if let Some(collector) = &module.apm_collector {
+            let mut text = collector.as_bytes().to_vec();
+            text.push(0);
+            let symbol = emitter.target.extern_symbol(frame::APM_COLLECTOR_SYMBOL);
+            data.add_named_symbol(symbol, &text);
+            shared.apm_collector = true;
+            // The last counts go out as the process exits through the exit
+            // hook, which every exit sequence the compiler emits runs (a
+            // runtime fatal that ends the process on the spot does not). A
+            // program hosting PHP extensions already uses the hook for their
+            // shutdown: both then run, the extensions' first, so their work
+            // is counted too (review: the extensions' hook alone lost the run
+            // and the last counts).
+            if emit == Emit::Executable {
+                let flush = emitter.target.extern_symbol("elephc_probe_apm_flush");
+                match emitter.exit_hook.take() {
+                    None => emitter.exit_hook = Some(flush),
+                    Some(hosted) => {
+                        emit_chained_exit_hooks(emitter, &hosted, &flush);
+                        emitter.exit_hook = Some(CHAINED_EXIT_HOOKS.to_string());
+                    }
+                }
+            }
+        }
         if let Some(key) = module.probe_key {
             let symbol = emitter.target.extern_symbol("elephc_probe_build_key");
             data.add_named_symbol(symbol, &key);
@@ -146,6 +225,9 @@ pub(super) fn emit_module(
         &mut shared,
         regalloc_linear,
     )?;
+    super::shared_property_read::emit_helpers(module, emitter, data, &mut shared)?;
+    super::shared_literal_property_read::emit_helpers(module, emitter, data, &mut shared)?;
+    super::shared_literal_property_write::emit_helpers(module, emitter, data, &mut shared)?;
     // In `--web` builds the reset routine references every request superglobal.
     // If a superglobal is never read or written by user/prelude code, the symbol
     // would otherwise be missing from the object, so reserve storage up front.
@@ -197,6 +279,15 @@ pub(super) fn emit_module(
     // method or closure may call, so they must exist in every emit kind — including
     // `Emit::Cdylib`, which returns before the main function is emitted.
     super::enum_singletons::emit_enum_case_materializers(emitter, module, data);
+    // Builders the bodies asked for (and those they ask for in turn). `main` can request
+    // more, so the queue is drained again after it.
+    super::lower_inst::emit_pending_reflection_class_builders(
+        module,
+        emitter,
+        data,
+        &mut shared,
+        regalloc_linear,
+    )?;
     if emit.is_library() {
         return Ok(shared);
     }
@@ -217,6 +308,13 @@ pub(super) fn emit_module(
         regalloc_linear,
         web,
         web_isolation,
+    )?;
+    super::lower_inst::emit_pending_reflection_class_builders(
+        module,
+        emitter,
+        data,
+        &mut shared,
+        regalloc_linear,
     )?;
     // Generate the per-request reset routine only for `--web`, and only after the
     // handler body is emitted so every function static local (including any in the
@@ -320,7 +418,7 @@ fn emit_user_function(
         emitter.target,
         regalloc_linear,
         true,
-        frame::module_uses_backtrace(module) && function.has_source_identity(),
+        shared.module_runtime_facts(module).backtrace && function.has_source_identity(),
         false,
     );
     let epilogue_label = user_function_epilogue_symbol(function);
@@ -489,7 +587,7 @@ fn emit_class_method(
         emitter.target,
         regalloc_linear,
         true,
-        frame::module_uses_backtrace(module) && function.has_source_identity(),
+        shared.module_runtime_facts(module).backtrace && function.has_source_identity(),
         false,
     );
     let epilogue_label = format!("{}_epilogue", entry_label);
@@ -551,7 +649,10 @@ fn emit_generator_function(
             max_params
         )));
     }
-    emit_generator_constructor(emitter, entry_label, &callback_label, &param_types);
+    let guard_name = crate::names::generator_parameter_guard_name(&function.name);
+    let guard_symbol = module.closures.iter().find(|helper| helper.name == guard_name)
+        .map(|helper| function_symbol(&helper.name));
+    emit_generator_constructor(emitter, entry_label, &callback_label, &param_types, guard_symbol.as_deref());
     emit_endfn_marker(emitter, &function.name);
     emit_generator_body(
         module,
@@ -643,6 +744,7 @@ fn emit_generator_constructor(
     entry_label: &str,
     callback_label: &str,
     param_types: &[PhpType],
+    parameter_guard: Option<&str>,
 ) {
     use crate::codegen::runtime::{FIBER_START_ARGS_OFFSET, FIBER_START_ARG_COUNT_OFFSET};
     let target = emitter.target;
@@ -676,6 +778,10 @@ fn emit_generator_constructor(
             false,
             &mut cursor,
         );
+    }
+
+    if let Some(guard) = parameter_guard {
+        emit_generator_argument_call(emitter, guard, param_types);
     }
 
     // -- allocate the Generator coroutine object --
@@ -802,7 +908,7 @@ fn emit_generator_body(
         emitter.target,
         regalloc_linear,
         true,
-        frame::module_uses_backtrace(module) && function.has_source_identity(),
+        shared.module_runtime_facts(module).backtrace && function.has_source_identity(),
         false,
     );
     let epilogue_label = format!("{}_epilogue", body_label);
@@ -850,7 +956,6 @@ fn emit_generator_callback(
         Arch::X86_64 => "r12",
     };
     let result_reg = abi::int_result_reg(emitter); // x0 / rax
-    let assignments = abi::build_outgoing_arg_assignments_for_target(target, param_types, 0);
 
     emitter.blank();
     emitter.comment(&format!(
@@ -917,12 +1022,32 @@ fn emit_generator_callback(
         }
     }
 
-    // -- forward the unboxed parameters to the body through the normal call ABI --
-    // Push each parameter onto the temporary call stack in source order, then let
-    // `materialize_outgoing_args` place them into argument registers and the caller-stack
-    // overflow area exactly as an ordinary call would. This routes parameters beyond the
-    // ABI register budget (e.g. a 7th integer parameter on x86_64 SysV) through the stack
-    // instead of dropping them.
+    // Forward spilled parameters through the same ABI used by the eager validator.
+    emit_generator_argument_call(emitter, body_label, param_types);
+    match target.arch {
+        Arch::AArch64 => {
+            emitter.instruction(                                                // park the body return value for getReturn()
+                &format!("str x0, [x19, #{}]", GEN_RETURN_VALUE_OFFSET)
+            );
+            emitter.instruction("mov x0, #0");                                  // hand the fiber transfer value a null so it does not alias the return
+        }
+        Arch::X86_64 => {
+            emitter.instruction(&format!(                                       // park the body return value for getReturn()
+                "mov QWORD PTR [r12 + {}], rax",
+                GEN_RETURN_VALUE_OFFSET
+            ));
+            emitter.instruction("xor eax, eax");                                // hand the fiber transfer value a null so it does not alias the return
+        }
+    }
+    abi::load_at_offset(emitter, gen_cache, GEN_SAVE_OFF); // restore the caller's callee-saved generator-object cache register
+    abi::emit_frame_restore(emitter, frame_size);
+    abi::emit_return(emitter);
+}
+
+/// Calls an EIR generator validator or body using spilled parameters and the shared target ABI.
+fn emit_generator_argument_call(emitter: &mut Emitter, label: &str, param_types: &[PhpType]) {
+    let target = emitter.target;
+    let assignments = abi::build_outgoing_arg_assignments_for_target(target, param_types, 0);
     for (idx, ty) in param_types.iter().enumerate() {
         let slot = gen_param_slot(idx);
         match gen_param_kind(ty) {
@@ -963,35 +1088,9 @@ fn emit_generator_callback(
     };
     abi::emit_reserve_temporary_stack(emitter, call_pad);
 
-    // -- run the body, park its return value, and yield a null fiber transfer value --
-    match target.arch {
-        Arch::AArch64 => {
-            emitter.instruction(&format!("bl {}", body_label));                 // run the generator body to completion; x0 = boxed return value
-        }
-        Arch::X86_64 => {
-            emitter.instruction(&format!("call {}", body_label));               // run the generator body to completion; rax = boxed return value
-        }
-    }
-    abi::emit_release_temporary_stack(emitter, call_pad); // drop the ARM64 nested-call alignment pad
-    abi::emit_release_temporary_stack(emitter, overflow_bytes); // drop any stack-passed parameters after the body returns
-    match target.arch {
-        Arch::AArch64 => {
-            emitter.instruction(                                                // park the body return value for getReturn()
-                &format!("str x0, [x19, #{}]", GEN_RETURN_VALUE_OFFSET)
-            );
-            emitter.instruction("mov x0, #0");                                  // hand the fiber transfer value a null so it does not alias the return
-        }
-        Arch::X86_64 => {
-            emitter.instruction(&format!(                                       // park the body return value for getReturn()
-                "mov QWORD PTR [r12 + {}], rax",
-                GEN_RETURN_VALUE_OFFSET
-            ));
-            emitter.instruction("xor eax, eax");                                // hand the fiber transfer value a null so it does not alias the return
-        }
-    }
-    abi::load_at_offset(emitter, gen_cache, GEN_SAVE_OFF); // restore the caller's callee-saved generator-object cache register
-    abi::emit_frame_restore(emitter, frame_size);
-    abi::emit_return(emitter);
+    abi::emit_call_label(emitter, label);
+    abi::emit_release_temporary_stack(emitter, call_pad);
+    abi::emit_release_temporary_stack(emitter, overflow_bytes);
 }
 
 /// Returns the runtime metadata entry label for an EIR class-method function.
@@ -1042,7 +1141,7 @@ fn emit_main_function(
         emitter.target,
         regalloc_linear,
         false,
-        frame::module_uses_backtrace(module),
+        shared.module_runtime_facts(module).backtrace,
         web,
     );
     if web {
@@ -1422,10 +1521,13 @@ fn emit_blocks(ctx: &mut FunctionContext<'_>) -> Result<()> {
         ctx.machine_layout.next_block = order.get(position + 1).map(|&next| blocks[next].id);
         ctx.machine_layout.fused_compare =
             block_layout::fusible_compare(ctx.function, &blocks[index], &use_counts);
+        ctx.machine_layout.fused_overflow =
+            block_layout::fusible_overflow(ctx.function, &blocks[index], &use_counts);
         emit_block(ctx, &blocks[index])?;
     }
     ctx.machine_layout.next_block = None;
     ctx.machine_layout.fused_compare = None;
+    ctx.machine_layout.fused_overflow = None;
     ctx.flush_cold_section();
     // The text peepholes pay off in loops and in small functions (often called from loops);
     // large loop-free bodies (generated helpers and dispatch code) skip them, keeping compile
@@ -1448,7 +1550,11 @@ fn emit_block(ctx: &mut FunctionContext<'_>, block: &BasicBlock) -> Result<()> {
     ctx.emitter.label(&block_label);
     for inst_id in &block.instructions {
         emit_instruction_source_marker(ctx, *inst_id)?;
-        lower_inst::lower_instruction(ctx, *inst_id)?;
+        lower_inst::lower_instruction(ctx, *inst_id).map_err(|error| {
+            CodegenIrError::invalid_module(format!(
+                "{error} (function {}, instruction {inst_id:?})", ctx.function.name,
+            ))
+        })?;
         if ctx.uses_pcntl_async_signals() {
             abi::emit_call_label(ctx.emitter, "__rt_pcntl_async_dispatch_preserving");
         }
@@ -1956,5 +2062,52 @@ mod normalization_tests {
         assert!(normalized.contains("    .ascii \"L_payload_17\""));
         assert!(!normalized.contains("b L_payload_17"));
         assert_ne!(normalized, normalize_body_text(second, &function));
+    }
+}
+
+#[cfg(test)]
+mod exit_hook_tests {
+    use super::*;
+    use crate::codegen::platform::{Platform, Target};
+
+    /// A program hosting PHP extensions that sends its transaction counts
+    /// runs both exit hooks, the extensions' first, and tells the APM flush
+    /// the exit status: the extensions' hook alone lost the run and the last
+    /// counts (review).
+    #[test]
+    fn chained_exit_hooks_run_both_with_the_status() {
+        for (target, hosted, flush, keep, reload) in [
+            (
+                Target::new(Platform::MacOS, Arch::AArch64),
+                "bl _elephc_php_ext_exit_hook",
+                "bl _elephc_probe_apm_flush",
+                "mov x19, x0",
+                "mov x0, x19",
+            ),
+            (
+                Target::new(Platform::Linux, Arch::X86_64),
+                "call elephc_php_ext_exit_hook",
+                "call elephc_probe_apm_flush",
+                "mov ebx, edi",
+                "mov edi, ebx",
+            ),
+        ] {
+            let mut emitter = Emitter::new(target);
+            emit_chained_exit_hooks(
+                &mut emitter,
+                hosted.split_whitespace().last().unwrap(),
+                flush.split_whitespace().last().unwrap(),
+            );
+            let asm = emitter.output();
+            let lines: Vec<&str> = asm.lines().map(str::trim).collect();
+            let at = |needle: &str| lines.iter().position(|line| line.starts_with(needle)).expect(needle);
+            let (first, second) = (at(hosted), at(flush));
+            assert!(at(keep) < first && first < second, "the extensions shut down first:\n{asm}");
+            assert!(
+                lines[first + 1..second].iter().any(|line| line.starts_with(reload)),
+                "the flush is told the status:\n{asm}"
+            );
+            assert!(asm.contains(CHAINED_EXIT_HOOKS), "{asm}");
+        }
     }
 }

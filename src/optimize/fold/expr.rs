@@ -33,8 +33,30 @@ pub(in crate::optimize) fn fold_params(
 )> {
     params
         .into_iter()
-        .map(|(name, type_expr, default, is_ref)| (name, type_expr, default.map(fold_expr), is_ref))
+        .map(|(name, type_expr, default, is_ref)| (name, type_expr, default.map(fold_parameter_default), is_ref))
         .collect()
+}
+
+thread_local! {
+    /// Set while a parameter default is folded (see [`fold_parameter_default`]).
+    static FOLDING_PARAMETER_DEFAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Folds a parameter default as php-src's `zend_eval_const_expr` does: a conditional whose
+/// condition does not fold keeps its branches as written. Whether a branch was folded decides
+/// whether its value is an interned or immutable literal, which `RECV_INIT` caches, or one
+/// built on each call (`crate::ir_lower::initializer_reads::parameter_default_is_refcounted`).
+fn fold_parameter_default(default: Expr) -> Expr {
+    let previous = FOLDING_PARAMETER_DEFAULT.with(|flag| flag.replace(true));
+    let folded = fold_expr(default);
+    FOLDING_PARAMETER_DEFAULT.with(|flag| flag.set(previous));
+    folded
+}
+
+/// Reports whether a conditional with folded condition `condition` keeps its branches as
+/// written: inside a parameter default, when the condition is not a literal.
+fn keeps_conditional_branches(condition: &Expr) -> bool {
+    FOLDING_PARAMETER_DEFAULT.with(|flag| flag.get()) && super::scalar::scalar_value(condition).is_none()
 }
 
 /// Folds default expressions in a class property declaration.
@@ -107,6 +129,8 @@ pub(in crate::optimize) fn fold_enum_case(case: EnumCaseDecl) -> EnumCaseDecl {
 pub(in crate::optimize) fn fold_expr(expr: Expr) -> Expr {
     let span = expr.span;
     let kind = match expr.kind {
+        kind @ ExprKind::Runtime(_) => kind,
+        ExprKind::Reference(inner) => ExprKind::Reference(Box::new(fold_expr(*inner))),
         // `IncludeValue` is a transient parser node fully expanded by the resolver;
         // it can never reach this pass.
         ExprKind::IncludeValue { .. } => {
@@ -149,6 +173,9 @@ pub(in crate::optimize) fn fold_expr(expr: Expr) -> Expr {
         ExprKind::Print(inner) => ExprKind::Print(Box::new(fold_expr(*inner))),
         ExprKind::NullCoalesce { value, default } => {
             let value = fold_expr(*value);
+            if keeps_conditional_branches(&value) {
+                return Expr::new(ExprKind::NullCoalesce { value: Box::new(value), default }, span);
+            }
             let default = fold_expr(*default);
             try_fold_null_coalesce(&value, &default).unwrap_or_else(|| ExprKind::NullCoalesce {
                 value: Box::new(value),
@@ -191,6 +218,47 @@ pub(in crate::optimize) fn fold_expr(expr: Expr) -> Expr {
         ExprKind::PostDecrement(name) => ExprKind::PostDecrement(name),
         ExprKind::FunctionCall { name, args } => {
             let args = args.into_iter().map(fold_expr).collect::<Vec<_>>();
+            // `str_replace([literal, ...], 'replacement', $subject)` is a chain of scalar
+            // replacements. Folding it before lowering keeps the runtime's string-only
+            // helper while matching PHP's array-search form for the common literal case.
+            if name
+                .as_canonical()
+                .trim_start_matches('\\')
+                .eq_ignore_ascii_case("str_replace")
+                && args.len() == 3
+            {
+                if let (
+                    ExprKind::ArrayLiteral(items),
+                    ExprKind::StringLiteral(replacement),
+                ) = (&args[0].kind, &args[1].kind)
+                {
+                    if !items.is_empty()
+                        && items.iter().all(|item| matches!(item.kind, ExprKind::StringLiteral(_)))
+                    {
+                        let mut subject = args[2].clone();
+                        // PHP applies search entries left to right. Wrapping forward puts the
+                        // first entry innermost, so it runs first; reversing applied the last
+                        // entry before it and changed overlapping replacements.
+                        for item in items.iter() {
+                            subject = Expr::new(
+                                ExprKind::FunctionCall {
+                                    name: name.clone(),
+                                    args: vec![
+                                        item.clone(),
+                                        Expr::new(
+                                            ExprKind::StringLiteral(replacement.clone()),
+                                            args[1].span,
+                                        ),
+                                        subject,
+                                    ],
+                                },
+                                span,
+                            );
+                        }
+                        return fold_expr(subject);
+                    }
+                }
+            }
             if let Some(rebound) = namespace_fallbacks::resolve_call(&name, &args, span) {
                 return fold_expr(rebound);
             }
@@ -288,6 +356,9 @@ pub(in crate::optimize) fn fold_expr(expr: Expr) -> Expr {
             else_expr,
         } => {
             let condition = fold_expr(*condition);
+            if keeps_conditional_branches(&condition) {
+                return Expr::new(ExprKind::Ternary { condition: Box::new(condition), then_expr, else_expr }, span);
+            }
             let then_expr = fold_expr(*then_expr);
             let else_expr = fold_expr(*else_expr);
             try_fold_ternary(&condition, &then_expr, &else_expr).unwrap_or_else(|| {
@@ -300,6 +371,9 @@ pub(in crate::optimize) fn fold_expr(expr: Expr) -> Expr {
         }
         ExprKind::ShortTernary { value, default } => {
             let value = fold_expr(*value);
+            if keeps_conditional_branches(&value) {
+                return Expr::new(ExprKind::ShortTernary { value: Box::new(value), default }, span);
+            }
             let default = fold_expr(*default);
             try_fold_short_ternary(&value, &default).unwrap_or_else(|| ExprKind::ShortTernary {
                 value: Box::new(value),
@@ -315,6 +389,7 @@ pub(in crate::optimize) fn fold_expr(expr: Expr) -> Expr {
         }
         ExprKind::Closure {
             params,
+            param_attributes,
             variadic,
             variadic_by_ref,
             variadic_type,
@@ -334,6 +409,7 @@ pub(in crate::optimize) fn fold_expr(expr: Expr) -> Expr {
             );
             ExprKind::Closure {
                 params: fold_params(params),
+                param_attributes,
                 variadic,
                 variadic_by_ref,
                 variadic_type,

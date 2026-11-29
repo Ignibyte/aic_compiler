@@ -36,18 +36,26 @@ pub fn contracts() -> &'static [BuiltinContract] {
             let curl_capacity = 0;
             let mut contracts = Vec::with_capacity(
                 crate::catalog_data::CONTRACTS.len()
+                    + crate::catalog_filter::CONTRACTS.len()
                     + crate::catalog_gmp::CONTRACTS.len()
+                    + crate::catalog_locale::CONTRACTS.len()
                     + crate::catalog_mbstring::CONTRACTS.len()
                     + crate::catalog_pcntl::CONTRACTS.len()
+                    + crate::catalog_tidy::CONTRACTS.len()
                     + crate::catalog_xml::CONTRACTS.len()
+                    + crate::catalog_zip::CONTRACTS.len()
                     + crate::catalog_surfaces::SURFACE_CONTRACTS.len()
                     + curl_capacity,
             );
             contracts.extend_from_slice(crate::catalog_data::CONTRACTS);
+            contracts.extend_from_slice(crate::catalog_filter::CONTRACTS);
             contracts.extend_from_slice(crate::catalog_gmp::CONTRACTS);
+            contracts.extend_from_slice(crate::catalog_locale::CONTRACTS);
             contracts.extend_from_slice(crate::catalog_mbstring::CONTRACTS);
             contracts.extend_from_slice(crate::catalog_pcntl::CONTRACTS);
+            contracts.extend_from_slice(crate::catalog_tidy::CONTRACTS);
             contracts.extend_from_slice(crate::catalog_xml::CONTRACTS);
+            contracts.extend_from_slice(crate::catalog_zip::CONTRACTS);
             contracts.extend_from_slice(crate::catalog_surfaces::SURFACE_CONTRACTS);
             #[cfg(feature = "curl")]
             contracts.extend_from_slice(crate::catalog_curl::CURL_CONTRACTS);
@@ -162,14 +170,39 @@ mod tests {
         // branch adds (see `support.rs` for the roll-call).
         // +4: the `ptr_read_f32`/`ptr_write_f32`/`ptr_read_f64`/`ptr_write_f64` pointer builtins.
         // +1: `buffer_ptr`, the payload address of a buffer.
+        // +5: SimpleXML loaders/import plus internal allocation and diagnostic helpers.
         // +5: native heap usage, peak reset, and allocation/free counters.
-        // +4: the internal `__elephc_ptr_get` and `__elephc_zval_{pack,free,unpack}` aliases
-        // the extension-hosting prelude calls.
+        // +8: FileInfo procedures and shared warning/deprecation helpers.
+        // +4: internal pointer/zval aliases used by extension hosting.
         // +2: PHP 8.5 array value-edge functions.
+        // +23: the rest of the mysqli procedural surface (bind_result/fetch, async poll,
+        // statistics, warnings, change_user, ssl_set, statement attributes, and so on).
+        // +1: `__elephc_reflection_class_build`, the internal call that runs a compiled
+        // per-class `ReflectionClass` builder for `getDeclaringClass()`.
+        // +1: `__elephc_eval_reflection_class_build`, its eval twin for the class names
+        // eval-built member reflectors store.
+        // +24: the `tidy_*` procedures of the tidy prelude.
+        // +1: `__elephc_call_strict_types`, the internal strictness reader the random
+        // prelude's injected constructor calls.
+        // +7: the complete `ctype_*` surface (cntrl/graph/lower/print/punct/upper/xdigit).
+        // +2: the PHP-visible setlocale/nl_langinfo contracts declared by the locale prelude.
+        // +3: the internal libc setlocale and nl_langinfo helpers it calls.
+        // +2: `__elephc_builtin_warning_at` / `__elephc_builtin_deprecated_at`, the tokenizer
+        // prelude's line-aware diagnostic helpers.
+        // +3: `preg_grep`, `preg_last_error`, and `preg_last_error_msg`.
+        // +1: the internal `__elephc_set_memory_limit` runtime setter.
+        // +3: the internal compiled-pattern helpers the `preg_grep()` prelude calls.
+        // +2: the PHP-visible `addcslashes()` and `parse_str()` contracts.
+        // +7: the filter_* prelude contracts.
+        // +1: the internal byte-preserving `parse_str()` query parser.
+        // +2: the internal `__elephc_unserialize_store_property` and
+        // `__elephc_phar_archive_valid` helpers.
+        // +7: the ext/posix bridge builtins `posix_kill`, `posix_isatty`, `posix_geteuid`,
+        // `posix_getpgrp`, `posix_get_last_error`, `posix_errno` and `posix_strerror`.
+        // +10: the deprecated procedural `zip_*` prelude contracts.
         // Fork: +1 `flush`, +2 the `--web` prelude's `is_uploaded_file` and `move_uploaded_file`,
-        // +2 `preg_last_error` and `preg_last_error_msg` (#235), +7 the openssl key prelude's
-        // functions (key loading, sign, verify, details).
-        assert_eq!(contracts().len(), 1260 + curl_surface);
+        // +7 the openssl key prelude's functions (key loading, sign, verify, details).
+        assert_eq!(contracts().len(), 1363 + curl_surface);
         assert_eq!(lookup("STRLEN").map(|contract| contract.name), Some("strlen"));
         assert_eq!(lookup("\\parse_url").map(|contract| contract.name), Some("parse_url"));
     }

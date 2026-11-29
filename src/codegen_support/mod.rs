@@ -8,6 +8,7 @@
 //! - Keeps this module as a narrow API surface; state and class-inventory logic live in dedicated modules.
 
 pub(crate) mod abi;
+pub(crate) mod apm_init;
 pub(crate) mod arrays;
 pub(crate) mod bcmath;
 pub(crate) mod callable_descriptor;
@@ -48,13 +49,15 @@ mod wrappers;
 
 pub(crate) use arrays::emit_array_value_type_stamp;
 pub(crate) use compilation_context::{
-    compile_is_web_sapi, compile_php_version, ini_overrides, linked_extensions,
+    compile_is_web_sapi, compile_php_version, linked_extensions, memory_limit_bytes,
     opcache_api_restricted, opcache_manifest_len,
 };
 pub use compilation_context::{
-    autoload_rule_count, set_autoload_rule_count, set_compile_profile, set_ini_overrides,
-    set_linked_extensions, set_opcache_api_restricted, set_opcache_manifest_len,
+    autoload_rule_count, ini_bool, ini_overrides, parse_startup_memory_limit_bytes,
+    set_autoload_rule_count, set_compile_profile, set_ini_overrides, set_linked_extensions,
+    set_opcache_api_restricted, set_opcache_manifest_len,
 };
+pub(crate) use compilation_context::startup_memory_limit_value;
 pub(crate) use declaration_order::{
     declared_class_names, declared_interface_names, declared_trait_names,
 };
@@ -67,7 +70,7 @@ pub use driver_support::{
     generate_runtime_with_features_pic,
 };
 use emitted_classes::collect_emitted_class_names;
-pub(crate) use prescan::collect_constants;
+pub(crate) use prescan::{collect_constants, stmt_declares_scanned_constant};
 pub use runtime_features::{LinkRequirement, RuntimeFeatures};
 pub use runtime_features::{
     force_runtime_features_for_flag, link_requirements_for_runtime_features,
@@ -75,9 +78,10 @@ pub use runtime_features::{
 };
 pub(crate) use sentinels::NULL_SENTINEL;
 pub(crate) use value_boxing::{
+    emit_box_current_php_return_as_mixed,
     emit_box_current_owned_value_as_mixed, emit_box_current_value_as_mixed,
     emit_box_runtime_payload_as_mixed, emit_release_pushed_refcounted_temp_after_array_push,
-    container_value_tag, mixed_unbox_payload_reg, runtime_value_tag,
+    container_value_tag, mixed_unbox_payload_reg, runtime_value_tag, REFERENCE_CELL_VALUE_TAG,
 };
 pub(crate) use wrappers::{
     emit_callback_wrapper, emit_extern_callback_trampoline, emit_fiber_wrapper,

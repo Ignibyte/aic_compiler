@@ -90,43 +90,28 @@ pub(super) fn lower_try_catch(
     ctx.clear_static_callable_locals();
     emit_try_pop_handler(ctx, handler_token, span);
     lower_catch_dispatch(ctx, catches, &mut exits, span);
-    finish_try_type_join(ctx, exits, after_block, catches, span);
+    finish_try_type_join(ctx, exits, after_block, span);
 }
 
 /// Joins the local types of every fall-through exit at the post-try block and positions there.
 ///
 /// The try body and each catch clause reach `try.after` on different paths, and each leaves its
-/// own facts about the locals it wrote. Lowering the catches after the body used to hand the post-try
-/// code whatever the LAST catch left: `try { $a = f(); } catch (E) { $a = []; }` with a `mixed` `f()`
-/// typed the reads below as `array`, so the try path's boxed value was read as an indexed array.
-/// The same join `if` chains use reconciles them (`conditionals::finish_if_type_join`).
-///
-/// A catch that leaves through `break` or `continue` carries its locals to the loop's exit or
-/// header, and lowering types those from the state after the `try`, not from the catch's own
-/// exit. So when the try body is the only fall-through, the post-try code keeps the state the
-/// last catch left, as it did before this join.
+/// own facts about the locals it wrote. Handing the post-try code whatever the last catch left
+/// typed `try { $a = f(); } catch (E) { $a = []; }` with a `mixed` `f()` as an array below, so
+/// the try path's boxed value was read as an indexed array. The `if` chain's join reconciles
+/// them (fork, `conditionals::finish_if_type_join`).
 fn finish_try_type_join(
     ctx: &mut LoweringContext<'_, '_>,
-    exits: Vec<IfArmExit>,
+    exits: Vec<crate::ir_lower::context::IfArmExit>,
     after_block: BlockId,
-    catches: &[CatchClause],
     span: Span,
 ) {
-    let after_reachable = !exits.is_empty();
-    let loop_control_catch = catches.iter().any(|catch| {
-        matches!(
-            catch.body.last().map(|stmt| &stmt.kind),
-            Some(StmtKind::Break(_) | StmtKind::Continue(_))
-        )
-    });
-    if exits.len() == 1 && loop_control_catch {
-        branch_arm_tails(ctx, &exits, after_block);
+    if exits.is_empty() {
+        ctx.builder.position_at_end(after_block);
+        ctx.builder.terminate(Terminator::Unreachable);
     } else {
         finish_if_type_join(ctx, exits, after_block, span);
-    }
-    ctx.builder.position_at_end(after_block);
-    if !after_reachable {
-        ctx.builder.terminate(Terminator::Unreachable);
+        ctx.builder.position_at_end(after_block);
     }
     ctx.clear_static_callable_locals();
 }
@@ -178,12 +163,22 @@ pub(super) fn lower_try_catch_finally(
         Op::TryPushHandler.default_effects(),
         Some(span),
     );
-    let depth = push_finally_frame(ctx, finally_body, false, Some((handler_token, span)));
+    let depth = push_finally_frame(
+        ctx,
+        finally_body,
+        false,
+        Some((handler_token, span)),
+    );
     // See the twin in `lower_try_catch`: the handler is active for this body only.
     ctx.push_try_loop_depth();
     lower_block(ctx, try_body);
     ctx.pop_try_loop_depth();
     pop_finally_frame_if_active(ctx, depth);
+    // The finalizer is emitted once for the normal edge and again for every exceptional edge.
+    // Preserve the try exit facts before the first copy: an `unset` or retype in that copy must
+    // not change how the handler-side copies lower their earlier statements.
+    let handler_types = ctx.local_types_snapshot();
+    let handler_initialized = ctx.initialized_slots_snapshot();
     if !ctx.builder.insertion_block_is_terminated() {
         emit_try_pop_handler(ctx, handler_token, span);
         lower_block(ctx, finally_body);
@@ -193,10 +188,12 @@ pub(super) fn lower_try_catch_finally(
     }
 
     ctx.builder.position_at_end(handler_block);
+    ctx.restore_local_types(handler_types);
+    ctx.restore_initialized_slots(handler_initialized);
     ctx.clear_static_callable_locals();
     emit_try_pop_handler(ctx, handler_token, span);
     lower_catch_dispatch_with_finally(ctx, catches, &mut exits, finally_body, span);
-    finish_try_type_join(ctx, exits, after_block, catches, span);
+    finish_try_type_join(ctx, exits, after_block, span);
 }
 
 /// Emits the runtime cleanup for a pushed try/catch handler.
@@ -214,10 +211,14 @@ pub(super) fn emit_try_pop_handler(ctx: &mut LoweringContext<'_, '_>, handler_to
 pub(super) fn lower_catch_dispatch(
     ctx: &mut LoweringContext<'_, '_>,
     catches: &[CatchClause],
-    exits: &mut Vec<IfArmExit>,
+    exits: &mut Vec<crate::ir_lower::context::IfArmExit>,
     span: Span,
 ) {
+    let dispatch_types = ctx.local_types_snapshot();
+    let dispatch_initialized = ctx.initialized_slots_snapshot();
     for catch in catches {
+        ctx.restore_local_types(dispatch_types.clone());
+        ctx.restore_initialized_slots(dispatch_initialized.clone());
         let catch_body = ctx.builder.create_named_block("try.catch_body", Vec::new());
         let next_catch = ctx.builder.create_named_block("try.catch_next", Vec::new());
         lower_catch_match(ctx, catch, catch_body, next_catch, span);
@@ -238,16 +239,19 @@ pub(super) fn lower_catch_dispatch(
     crate::ir_lower::stmt::control_exit::terminate_throw(ctx, current.value);
 }
 
-/// Lowers catch dispatch with finalizers and records each catch that falls through to the
-/// post-try join.
+/// Lowers catch dispatch with finalizers and records each catch that falls through to the join.
 pub(super) fn lower_catch_dispatch_with_finally(
     ctx: &mut LoweringContext<'_, '_>,
     catches: &[CatchClause],
-    exits: &mut Vec<IfArmExit>,
+    exits: &mut Vec<crate::ir_lower::context::IfArmExit>,
     finally_body: &[Stmt],
     span: Span,
 ) {
+    let dispatch_types = ctx.local_types_snapshot();
+    let dispatch_initialized = ctx.initialized_slots_snapshot();
     for catch in catches {
+        ctx.restore_local_types(dispatch_types.clone());
+        ctx.restore_initialized_slots(dispatch_initialized.clone());
         let catch_body = ctx.builder.create_named_block("try.catch_body", Vec::new());
         let next_catch = ctx.builder.create_named_block("try.catch_next", Vec::new());
         lower_catch_match(ctx, catch, catch_body, next_catch, span);
@@ -269,11 +273,20 @@ pub(super) fn lower_catch_dispatch_with_finally(
             Op::TryPushHandler.default_effects(),
             Some(span),
         );
-        let depth = push_finally_frame(ctx, finally_body, false, Some((body_token, span)));
+        let depth = push_finally_frame(
+            ctx,
+            finally_body,
+            false,
+            Some((body_token, span)),
+        );
         ctx.push_try_loop_depth();
         lower_block(ctx, &catch.body);
         ctx.pop_try_loop_depth();
         pop_finally_frame_if_active(ctx, depth);
+        // The unwind handler emits a second copy of the same finalizer. Keep the catch-body exit
+        // facts independent from mutations performed by the normal-edge copy below.
+        let unwind_types = ctx.local_types_snapshot();
+        let unwind_initialized = ctx.initialized_slots_snapshot();
         if !ctx.builder.insertion_block_is_terminated() {
             emit_try_pop_handler(ctx, body_token, span);
             lower_block(ctx, finally_body);
@@ -283,6 +296,8 @@ pub(super) fn lower_catch_dispatch_with_finally(
         }
         ctx.clear_static_callable_locals();
         ctx.builder.position_at_end(body_handler);
+        ctx.restore_local_types(unwind_types);
+        ctx.restore_initialized_slots(unwind_initialized);
         emit_try_pop_handler(ctx, body_token, span);
         lower_finally_with_pending_exception(ctx, finally_body, span);
         ctx.clear_static_callable_locals();
@@ -290,6 +305,8 @@ pub(super) fn lower_catch_dispatch_with_finally(
     }
 
     // No catch matched: the finalizer runs with the exception pending, then rethrows it.
+    ctx.restore_local_types(dispatch_types);
+    ctx.restore_initialized_slots(dispatch_initialized);
     lower_finally_with_pending_exception(ctx, finally_body, span);
 }
 

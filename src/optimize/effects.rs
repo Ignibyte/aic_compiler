@@ -86,6 +86,31 @@ fn internal_object_operators_available() -> bool {
     with_active_instance_dispatch_metadata(|metadata| metadata.is_some_and(|metadata| metadata.has_internal_object_operators))
 }
 
+/// Native boolean and array conversions can reject a SimpleXML object without a node.
+pub(super) fn internal_conversion_may_throw(expr: &Expr) -> bool {
+    internal_object_operators_available() && !literal_scalar_operand(expr)
+}
+
+/// Includes the implicit native conversion performed when evaluating a condition.
+fn condition_effect(expr: &Expr) -> Effect {
+    let effect = expr_effect(expr);
+    if internal_conversion_may_throw(expr) { effect.with_may_throw() } else { effect }
+}
+
+/// Unknown string-cast operands may be NaN or dispatch a PHP conversion callback.
+fn string_cast_effect(expr: &Expr) -> Effect {
+    let effect = expr_effect(expr);
+    let can_warn = match &expr.kind {
+        ExprKind::FloatLiteral(value) => value.is_nan(),
+        ExprKind::StringLiteral(_) | ExprKind::IntLiteral(_)
+        | ExprKind::BoolLiteral(_) | ExprKind::Null => false,
+        _ => true,
+    };
+    if can_warn {
+        effect.with_side_effects().with_may_throw().with_writes_globals()
+    } else { effect }
+}
+
 /// Returns true if any statement in `stmts` may throw, including implicit destruction.
 pub(super) fn block_may_throw(stmts: &[Stmt]) -> bool {
     block_effect(stmts).may_throw
@@ -119,11 +144,16 @@ pub(super) fn stmt_effect(stmt: &Stmt) -> Effect {
             } else { effect }
         }
         StmtKind::Throw(expr) => expr_effect(expr).with_side_effects().with_may_throw(),
-        StmtKind::Assign { value, .. }
-        | StmtKind::TypedAssign { value, .. }
-        | StmtKind::StaticPropertyAssign { value, .. } => {
-            expr_effect(value).with_side_effects()
+        StmtKind::Assign { name, value }
+        | StmtKind::TypedAssign { name, value, .. } => {
+            let effect = expr_effect(value).with_side_effects();
+            if is_reference_volatile(name) {
+                // A property-backed alias can validate or invoke Stringable callbacks.
+                effect.with_may_throw().with_writes_globals()
+            } else { effect }
         }
+        StmtKind::StaticPropertyAssign { value, .. } => expr_effect(value)
+            .with_side_effects().with_may_throw().with_writes_globals(),
         // The source can call PHP or resolve a property, and rebinding can retire a target
         // whose destructor throws or changes globals. Keep the enclosing exception boundary.
         StmtKind::RefAssign { source, .. } => expr_effect(source)
@@ -164,11 +194,11 @@ pub(super) fn stmt_effect(stmt: &Stmt) -> Effect {
             then_body,
             elseif_clauses,
             else_body,
-        } => expr_effect(condition)
+        } => condition_effect(condition)
             .combine(block_effect(then_body))
             .combine(combine_effects(
                 elseif_clauses.iter().map(|(condition, body)| {
-                    expr_effect(condition).combine(block_effect(body))
+                    condition_effect(condition).combine(block_effect(body))
                 }),
             ))
             .combine(
@@ -188,7 +218,7 @@ pub(super) fn stmt_effect(stmt: &Stmt) -> Effect {
                 .unwrap_or(Effect::PURE),
         ),
         StmtKind::While { condition, body } | StmtKind::DoWhile { condition, body } => {
-            expr_effect(condition).combine(block_effect(body))
+            condition_effect(condition).combine(block_effect(body))
         }
         StmtKind::For {
             init,
@@ -202,7 +232,7 @@ pub(super) fn stmt_effect(stmt: &Stmt) -> Effect {
             .combine(
                 condition
                     .as_ref()
-                    .map(|expr| expr_effect(expr))
+                    .map(condition_effect)
                     .unwrap_or(Effect::PURE),
             )
             .combine(
@@ -259,6 +289,8 @@ pub(super) fn stmt_effect(stmt: &Stmt) -> Effect {
         | StmtKind::TraitDecl { .. }
         | StmtKind::Return(None)
         | StmtKind::Break(_)
+        | StmtKind::Goto(_)
+        | StmtKind::GotoLabel(_)
         | StmtKind::Continue(_)
         | StmtKind::ExternFunctionDecl { .. }
         | StmtKind::ExternClassDecl { .. }
@@ -280,11 +312,52 @@ pub(super) fn expr_is_observable(expr: &Expr) -> bool {
     expr_effect(expr).is_observable() || !active_expr_thrown_types(expr).is_empty()
 }
 
+/// The effect of the runtime scalar-parameter checks the checker recorded for a call's
+/// arguments: besides throwing `TypeError`, an `int` binding can raise the precision
+/// deprecation, which runs the user error handler, and a `string` binding converts a
+/// `Stringable` through `__toString()`, so the binding itself can write globals before the
+/// callee runs, even when the callee is pure.
+pub(super) fn scalar_guard_effect(args: &[Expr]) -> Effect {
+    if super::binding_decisions::call_has_scalar_guard_arg(args) {
+        scalar_binding_guard_effect()
+    } else {
+        Effect::PURE
+    }
+}
+
+/// What a runtime scalar-parameter check can do while it binds one value: throw `TypeError`,
+/// run the user error handler (the `int` precision deprecation) or a `Stringable`'s
+/// `__toString()`, either of which can write globals. Shared by direct calls, calls through
+/// a callable value and the callbacks a builtin invokes.
+pub(super) fn scalar_binding_guard_effect() -> Effect {
+    Effect::PURE.with_side_effects().with_may_throw().with_writes_globals()
+}
+
+/// The binding effect of calling `callable` with arguments: the runtime callable invoker
+/// checks a value bound to a declared scalar parameter (see [`scalar_binding_guard_effect`]).
+/// A scalar literal is no exception: a callable selected at run time receives it boxed, so
+/// `$f(1.5)` for `fn(int $n)` raises the precision deprecation (whose handler can write
+/// globals or throw), and under `strict_types=1` `$f(1)` for `fn(string $s)` throws.
+///
+/// A variable that holds a tracked callable alias already carries its targets' binding effect
+/// (`aliases::callable_alias_from_expr`); an untracked one binds conservatively.
+pub(super) fn callable_value_binding_effect(callable: &Expr, args: &[Expr]) -> Effect {
+    let tracked_alias = matches!(callable.kind, ExprKind::Variable(_))
+        && aliases::callable_alias_from_expr(callable).is_some();
+    if !args.is_empty() && !tracked_alias && calls::callback_binding_may_throw(callable) {
+        scalar_binding_guard_effect()
+    } else {
+        Effect::PURE
+    }
+}
+
 /// Computes the combined `Effect` for an expression, including all sub-expressions and call effects.
 /// Covers all `ExprKind` variants, classifying reads, writes, calls, throws, output, and runtime-state interactions.
 /// For `MagicConstant`, returns `unreachable!` because they must be lowered before optimizer passes.
 pub(super) fn expr_effect(expr: &Expr) -> Effect {
     match &expr.kind {
+        ExprKind::Runtime(_) => Effect::PURE.with_side_effects().with_may_throw().with_writes_globals(),
+        ExprKind::Reference(inner) => expr_effect(inner),
         // `IncludeValue` is a transient parser node fully expanded by the resolver;
         // it can never reach this pass.
         ExprKind::IncludeValue { .. } => unreachable!(
@@ -296,17 +369,27 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
         | ExprKind::Variable(_)
         | ExprKind::BoolLiteral(_)
         | ExprKind::Null
-        | ExprKind::ConstRef(_)
         | ExprKind::This => Effect::PURE,
-        ExprKind::Negate(inner) => {
+        // A deprecated constant read raises E_DEPRECATED, which reaches the user error handler
+        // (output, globals, a throw), so it must survive like a call. Profiles that do not
+        // deprecate it only lose a dead-read elimination.
+        ExprKind::ConstRef(name) => {
+            if elephc_builtin_contract::global_constant_deprecation(name.as_str()).is_some() {
+                Effect::PURE.with_side_effects().with_may_throw().with_writes_globals()
+            } else {
+                Effect::PURE
+            }
+        }
+        ExprKind::Negate(inner) | ExprKind::BitNot(inner) => {
             let effect = expr_effect(inner);
             if internal_object_operators_available() && !literal_scalar_operand(inner) {
                 effect.with_may_throw()
             } else { effect }
         }
         ExprKind::Not(inner)
-        | ExprKind::BitNot(inner)
-        | ExprKind::ErrorSuppress(inner)
+        | ExprKind::Cast { target: CastType::Bool | CastType::Array, expr: inner } => condition_effect(inner),
+        ExprKind::Cast { target: CastType::String, expr: inner } => string_cast_effect(inner),
+        ExprKind::ErrorSuppress(inner)
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::PtrCast { expr: inner, .. } => expr_effect(inner),
         ExprKind::Spread(inner) => {
@@ -331,7 +414,9 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
                 operands.with_side_effects().with_may_throw().with_writes_globals()
             } else if binary_op_may_throw(op, right)
                 || array_arithmetic_candidate(left, op, right)
-                || (internal_object_operators_available() && internal_arithmetic_candidate(left, op, right)) {
+                || (internal_object_operators_available() && internal_arithmetic_candidate(left, op, right))
+                || (matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
+                    && (internal_conversion_may_throw(left) || internal_conversion_may_throw(right))) {
                 operands.with_may_throw()
             } else {
                 operands
@@ -344,7 +429,8 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
         ExprKind::NullCoalesce { value, default } => expr_effect(value).combine(expr_effect(default)),
         ExprKind::Pipe { value, callable } => expr_effect(value)
             .combine(expr_effect(callable))
-            .combine(expr_call_effect(callable)),
+            .combine(expr_call_effect(callable))
+            .combine(callable_value_binding_effect(callable, std::slice::from_ref(value.as_ref()))),
         ExprKind::Assignment {
             target,
             value,
@@ -360,18 +446,31 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
                     .map(expr_effect)
                     .unwrap_or(Effect::PURE),
             )
+            .combine(if matches!(&target.kind, ExprKind::Variable(name) if is_reference_volatile(name)) {
+                Effect::PURE.with_may_throw().with_writes_globals()
+            } else { Effect::PURE })
             .with_side_effects(),
-        ExprKind::PreIncrement(_)
-        | ExprKind::PostIncrement(_)
-        | ExprKind::PreDecrement(_)
-        | ExprKind::PostDecrement(_) => Effect::PURE.with_side_effects(),
+        ExprKind::PreIncrement(name)
+        | ExprKind::PostIncrement(name)
+        | ExprKind::PreDecrement(name)
+        | ExprKind::PostDecrement(name) => {
+            let effect = Effect::PURE.with_side_effects();
+            if is_reference_volatile(name) {
+                effect.with_may_throw().with_writes_globals()
+            } else { effect }
+        }
         ExprKind::FunctionCall { name, args } => combine_effects(args.iter().map(expr_effect))
-            .combine(function_call_effect(name.as_str(), args)),
+            .combine(function_call_effect(name.as_str(), args))
+            .combine(scalar_guard_effect(args)),
         ExprKind::ClosureCall { var, args } => combine_effects(args.iter().map(expr_effect))
-            .combine(callable_alias_effect(var)),
+            .combine(callable_alias_effect(var))
+            .combine(scalar_guard_effect(args))
+            .combine(callable_value_binding_effect(&Expr::var(var), args)),
         ExprKind::ExprCall { callee, args } => expr_effect(callee)
             .combine(combine_effects(args.iter().map(expr_effect)))
-            .combine(expr_call_effect(callee)),
+            .combine(expr_call_effect(callee))
+            .combine(scalar_guard_effect(args))
+            .combine(callable_value_binding_effect(callee, args)),
         ExprKind::NullsafeDynamicMethodCall {
             object,
             method,
@@ -405,20 +504,23 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
             .with_may_throw(),
         ExprKind::MethodCall { object, method, args } => expr_effect(object)
             .combine(combine_effects(args.iter().map(expr_effect)))
-            .combine(instance_method_call_effect(object, method)),
+            .combine(instance_method_call_effect(object, method))
+            .combine(scalar_guard_effect(args)),
         ExprKind::NullsafeMethodCall {
             object,
             method,
             args,
         } => expr_effect(object)
             .combine(combine_effects(args.iter().map(expr_effect)))
-            .combine(instance_method_call_effect(object, method)),
+            .combine(instance_method_call_effect(object, method))
+            .combine(scalar_guard_effect(args)),
         ExprKind::StaticMethodCall {
             receiver,
             method,
             args,
         } => combine_effects(args.iter().map(expr_effect))
-            .combine(static_method_call_effect(receiver, method)),
+            .combine(static_method_call_effect(receiver, method))
+            .combine(scalar_guard_effect(args)),
         ExprKind::ArrayLiteral(items) => combine_effects(items.iter().map(expr_effect)),
         ExprKind::ArrayLiteralAssoc(items) => combine_effects(
             items
@@ -461,11 +563,11 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
             condition,
             then_expr,
             else_expr,
-        } => expr_effect(condition)
+        } => condition_effect(condition)
             .combine(expr_effect(then_expr))
             .combine(expr_effect(else_expr)),
         ExprKind::ShortTernary { value, default } => {
-            expr_effect(value).combine(expr_effect(default))
+            condition_effect(value).combine(expr_effect(default))
         }
         ExprKind::Closure { .. } => Effect::PURE,
         ExprKind::NamedArg { value, .. } => expr_effect(value),
@@ -487,8 +589,17 @@ pub(super) fn expr_effect(expr: &Expr) -> Effect {
         ExprKind::StaticPropertyAccess { .. } => Effect::PURE.with_may_throw(),
         ExprKind::FirstClassCallable(target) => callable_target_effect(target),
         ExprKind::BufferNew { len, .. } => expr_effect(len).with_side_effects(),
+        ExprKind::ScopedConstantAccess { name, .. }
+            if elephc_builtin_contract::is_deprecated_class_constant_name(name)
+                || super::class_constant_may_deprecate(name) =>
+        {
+            Effect::PURE.with_side_effects().with_may_throw().with_writes_globals()
+        }
         ExprKind::ClassConstant { .. } | ExprKind::ScopedConstantAccess { .. } => Effect::PURE,
-        ExprKind::ObjectClassName { object } => expr_effect(object),
+        // `$value::class` throws a TypeError for a non-object: `Cannot use "::class" on null`
+        // for a nullable or `mixed` receiver, and an implicit string or array callable held in
+        // a `callable` slot.
+        ExprKind::ObjectClassName { object } => expr_effect(object).with_may_throw(),
         ExprKind::NewScopedObject { args, .. } => combine_effects(args.iter().map(expr_effect))
             .with_side_effects()
             .with_may_throw(),
@@ -553,7 +664,7 @@ fn instanceof_target_effect(target: &InstanceOfTarget) -> Effect {
     match target {
         InstanceOfTarget::Name(_) => Effect::PURE,
         InstanceOfTarget::Generic(_) => Effect::PURE,
-        InstanceOfTarget::Expr(expr) => expr_effect(expr),
+        InstanceOfTarget::Expr(expr) => expr_effect(expr).with_may_throw(),
     }
 }
 
@@ -586,4 +697,57 @@ pub(super) fn combine_effects(effects: impl IntoIterator<Item = Effect>) -> Effe
 fn output_effect(effect: Effect) -> Effect {
     let effect = effect.with_side_effects();
     if output::output_may_throw() { effect.with_may_throw() } else { effect }
+}
+
+/// Returns the user class-constant names whose initializer may read a deprecated constant when
+/// php-src first evaluates it: directly, or through another such constant. Names are compared
+/// without their class, which only costs dead-read eliminations of unrelated same-named
+/// constants.
+pub(super) fn deprecation_reading_class_constants(program: &[Stmt]) -> HashSet<String> {
+    let mut constants: Vec<(String, Expr)> = Vec::new();
+    collect_class_constants(program, &mut constants);
+    let mut reading: HashSet<String> = HashSet::new();
+    loop {
+        let before = reading.len();
+        for (name, value) in &constants {
+            if !reading.contains(name) && initializer_may_deprecate(value, &reading) {
+                reading.insert(name.clone());
+            }
+        }
+        if reading.len() == before {
+            return reading;
+        }
+    }
+}
+
+/// Collects every class, interface, trait, and enum constant declared in `program`.
+fn collect_class_constants(program: &[Stmt], out: &mut Vec<(String, Expr)>) {
+    for statement in program {
+        match &statement.kind {
+            StmtKind::ClassDecl { constants, .. }
+            | StmtKind::InterfaceDecl { constants, .. }
+            | StmtKind::TraitDecl { constants, .. }
+            | StmtKind::EnumDecl { constants, .. } => {
+                out.extend(constants.iter().map(|constant| (constant.name.clone(), constant.value.clone())));
+            }
+            StmtKind::NamespaceBlock { body, .. } => collect_class_constants(body, out),
+            _ => {}
+        }
+    }
+}
+
+/// Reports whether a constant initializer reads a deprecated global or builtin class constant,
+/// or a user class constant already known to.
+fn initializer_may_deprecate(expr: &Expr, reading: &HashSet<String>) -> bool {
+    let mut found = false;
+    crate::ir_lower::visit_constant_reads(expr, &mut |read| match &read.kind {
+        ExprKind::ConstRef(name) => {
+            found |= elephc_builtin_contract::global_constant_deprecation(name.as_str()).is_some();
+        }
+        ExprKind::ScopedConstantAccess { name, .. } => {
+            found |= elephc_builtin_contract::is_deprecated_class_constant_name(name) || reading.contains(name);
+        }
+        _ => {}
+    });
+    found
 }

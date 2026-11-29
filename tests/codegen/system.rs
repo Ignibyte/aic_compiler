@@ -432,42 +432,6 @@ echo date("Y-m-d H:i:s", $lower);
     assert_eq!(out, "2024-06-15 12:00:00,2024-06-15 12:30:00");
 }
 
-/// Verifies `strtotime` honors a whole-hour `±HH` offset after a time, the form PostgreSQL
-/// prints for `timestamptz` (`2024-06-15 12:30:45+00`), with a space or `T` separator and
-/// after an `HH:MM` time, and that it equals the `±HH:MM` spelling. It returned `false`.
-#[test]
-fn test_strtotime_whole_hour_offset() {
-    let out = compile_and_run(
-        r#"<?php
-date_default_timezone_set("UTC");
-echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30:45+00")), ",";
-echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30:45-03")), ",";
-echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15T12:30:45+05")), ",";
-echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30-03")), ",";
-echo strtotime("2024-06-15 12:30:45+00") === strtotime("2024-06-15 12:30:45+00:00") ? "=" : "!";
-"#,
-    );
-    assert_eq!(
-        out,
-        "2024-06-15 12:30:45,2024-06-15 15:30:45,2024-06-15 07:30:45,2024-06-15 15:30:00,="
-    );
-}
-
-/// Verifies a `DateTimeImmutable` built from PostgreSQL's `timestamptz` text (`+00`, `-03`)
-/// parses instead of throwing `DateMalformedStringException`.
-#[test]
-fn test_datetime_accepts_a_whole_hour_offset() {
-    let out = compile_and_run(
-        r#"<?php
-date_default_timezone_set("UTC");
-$a = new DateTimeImmutable("2026-11-17 08:30:00+00");
-$b = new DateTimeImmutable("2026-11-17 08:30:00.250000-03");
-echo $a->getTimestamp(), ",", $b->getTimestamp(), ",", $b->format("u");
-"#,
-    );
-    assert_eq!(out, "1794904200,1794915000,250000");
-}
-
 /// Verifies `strtotime` returns `false` (PHP's failure value) for malformed ISO-like strings
 /// that have extra junk after the datetime; a strict `=== false` check distinguishes failure
 /// from any valid timestamp.
@@ -3103,6 +3067,23 @@ fn test_is_callable_dynamic_builtin_string_returns_true() {
     assert_eq!(out, "y");
 }
 
+/// Verifies the runtime builtin lookup behind a dynamic `is_callable()` finds names in both
+/// table ranges (PHP builtins and elephc extension builtins such as `buffer_new`), whatever
+/// their case or a leading `\`, and refuses near misses that share a prefix with a builtin.
+///
+/// The lookup binary-searches each sorted range, so names on either side of an `_` boundary
+/// (`array_map`, `arraymap`) and prefixes (`str`, `strlen_`) exercise its ordering.
+#[test]
+fn test_is_callable_dynamic_builtin_lookup_covers_both_table_ranges() {
+    let out = compile_and_run(
+        r#"<?php
+            $names = explode(",", "abs,ARRAY_MAP,arraymap,Strlen,str,strlen_,\\ucfirst,buffer_new,BUFFER_NEW,zzz_missing,a");
+            foreach ($names as $name) { echo is_callable($name) ? "y" : "n"; }
+        "#,
+    );
+    assert_eq!(out, "yynynnyyynn");
+}
+
 /// Verifies `is_callable` correctly resolves a dynamic string (function argument) that names a
 /// user-defined function, demonstrating runtime catalog lookup for user functions.
 #[test]
@@ -3117,6 +3098,27 @@ fn test_is_callable_dynamic_user_function_string_returns_true() {
         "#,
     );
     assert_eq!(out, "y");
+}
+
+/// Verifies a dynamic `is_callable()` matches user function names case-insensitively and accepts
+/// one leading `\` on user, builtin and `Class::method` names, as PHP resolves them, while two
+/// leading separators name nothing.
+///
+/// User functions used to match only their exact spelling, and a fully qualified `"\name"`
+/// was never callable.
+#[test]
+fn test_is_callable_dynamic_names_ignore_case_and_a_leading_backslash() {
+    let out = compile_and_run(
+        r#"<?php
+            function my_helper() { return 1; }
+            class Foo { public static function bar() {} }
+            new Foo();
+            foreach (explode(",", "MY_HELPER,\\my_helper,\\StrLen,\\\\strlen,\\Foo::bar,\\\\Foo::bar,\\") as $name) {
+                echo is_callable($name) ? "y" : "n";
+            }
+        "#,
+    );
+    assert_eq!(out, "yyynynn");
 }
 
 /// Verifies `is_callable` returns false when a dynamic string names a function that does not exist.
@@ -3840,6 +3842,94 @@ echo function_exists("mktime") ? "1" : "0", function_exists("gmmktime") ? "1" : 
 "#,
     );
     assert_eq!(out, "2024-06-15 12:30:45|03-15|same-year|h12|11");
+}
+// --- Locale ---
+
+/// PHP's canonical C and POSIX locales are accepted and reported back unchanged.
+#[test]
+fn test_setlocale_accepts_c_and_posix() {
+    let out = compile_and_run(
+        r#"<?php
+var_dump(setlocale(LC_ALL, 'C'));
+var_dump(setlocale(LC_ALL, 'POSIX'));
+"#,
+    );
+    // glibc reports the POSIX alias as its canonical "C" name; Darwin reports "POSIX".
+    assert!(
+        out == "string(1) \"C\"\nstring(5) \"POSIX\"\n"
+            || out == "string(1) \"C\"\nstring(1) \"C\"\n",
+        "setlocale(POSIX) must preserve the platform's canonical name: {out:?}"
+    );
+}
+
+/// Additional locale arguments are tried left to right; unsupported names report false.
+#[test]
+fn test_setlocale_tries_variadic_locales_and_rejects_unknowns() {
+    let out = compile_and_run(
+        r#"<?php
+var_dump(setlocale(LC_ALL, 'bogus', 'C'));
+var_dump(setlocale(LC_ALL, 'bogus'));
+var_dump(setlocale(999, 'C'));
+var_dump(setlocale(LC_CTYPE, 'C'));
+"#,
+    );
+    assert_eq!(
+        out,
+        "string(1) \"C\"\nbool(false)\nbool(false)\nstring(1) \"C\"\n"
+    );
+}
+
+/// Every locale category constant is registered for the compiled target.
+#[test]
+fn test_locale_constants_are_defined() {
+    let out = compile_and_run(
+        r#"<?php
+echo defined('LC_ALL') ? '1' : '0';
+echo defined('LC_COLLATE') ? '1' : '0';
+echo defined('LC_CTYPE') ? '1' : '0';
+echo defined('LC_MESSAGES') ? '1' : '0';
+echo defined('LC_MONETARY') ? '1' : '0';
+echo defined('LC_NUMERIC') ? '1' : '0';
+echo defined('LC_TIME') ? '1' : '0';
+"#,
+    );
+    assert_eq!(out, "1111111");
+}
+
+/// Verifies `strtotime` honors a whole-hour `±HH` offset after a time, the form PostgreSQL
+/// prints for `timestamptz` (`2024-06-15 12:30:45+00`), with a space or `T` separator and
+/// after an `HH:MM` time, and that it equals the `±HH:MM` spelling. It returned `false`.
+#[test]
+fn test_strtotime_whole_hour_offset() {
+    let out = compile_and_run(
+        r#"<?php
+date_default_timezone_set("UTC");
+echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30:45+00")), ",";
+echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30:45-03")), ",";
+echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15T12:30:45+05")), ",";
+echo gmdate("Y-m-d H:i:s", strtotime("2024-06-15 12:30-03")), ",";
+echo strtotime("2024-06-15 12:30:45+00") === strtotime("2024-06-15 12:30:45+00:00") ? "=" : "!";
+"#,
+    );
+    assert_eq!(
+        out,
+        "2024-06-15 12:30:45,2024-06-15 15:30:45,2024-06-15 07:30:45,2024-06-15 15:30:00,="
+    );
+}
+
+/// Verifies a `DateTimeImmutable` built from PostgreSQL's `timestamptz` text (`+00`, `-03`)
+/// parses instead of throwing `DateMalformedStringException`.
+#[test]
+fn test_datetime_accepts_a_whole_hour_offset() {
+    let out = compile_and_run(
+        r#"<?php
+date_default_timezone_set("UTC");
+$a = new DateTimeImmutable("2026-11-17 08:30:00+00");
+$b = new DateTimeImmutable("2026-11-17 08:30:00.250000-03");
+echo $a->getTimestamp(), ",", $b->getTimestamp(), ",", $b->format("u");
+"#,
+    );
+    assert_eq!(out, "1794904200,1794915000,250000");
 }
 
 /// Verifies `preg_match()` with a literal pattern stores each named group under its name, just
