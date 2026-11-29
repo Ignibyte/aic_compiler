@@ -189,6 +189,12 @@ pub(in crate::interpreter) enum EvalDirectHook {
     Xml,
     /// Forwards fileinfo to the compiled host prelude.
     Fileinfo,
+    /// Forwards locale functions to the compiled host prelude.
+    Locale,
+    /// Forwards the tidy surface to the compiled host prelude.
+    Tidy,
+    /// Forwards the filter surface to the compiled host prelude.
+    Filter,
     /// Dispatches `number_format(...)`.
     NumberFormat,
     /// Dispatches the bridge-backed OpenSSL cipher builtins.
@@ -223,6 +229,12 @@ pub(in crate::interpreter) enum EvalDirectHook {
     PregReplace,
     /// Dispatches `preg_replace_callback(...)`.
     PregReplaceCallback,
+    /// Dispatches `preg_grep(...)`.
+    PregGrep,
+    /// Dispatches `preg_last_error(...)`.
+    PregLastError,
+    /// Dispatches `preg_last_error_msg(...)`.
+    PregLastErrorMsg,
     /// Dispatches `preg_split(...)`.
     PregSplit,
     /// Dispatches `buffer_free(...)`.
@@ -271,6 +283,8 @@ pub(in crate::interpreter) enum EvalDirectHook {
     PtrWriteF64,
     /// Dispatches `ptr_write_string(...)`.
     PtrWriteString,
+    /// Dispatches `addcslashes(...)`.
+    Addcslashes,
     /// Dispatches `addslashes(...)` and `stripslashes(...)`.
     Slashes,
     /// Dispatches `strip_tags(...)`.
@@ -287,7 +301,7 @@ pub(in crate::interpreter) enum EvalDirectHook {
     StringPosition,
     /// Dispatches string search predicate builtins.
     StringSearch,
-    /// Dispatches `explode(...)` and `implode(...)`.
+    /// Dispatches `explode(...)`, `implode(...)` and its `join(...)` alias.
     StringSplitJoin,
     /// Dispatches stream boolean predicate builtins.
     StreamBoolPredicate,
@@ -380,13 +394,7 @@ impl EvalDirectHook {
             Self::Cosh => eval_builtin_cosh(args, context, scope, values),
             Self::CountChars => eval_builtin_count_chars(args, context, scope, values),
             Self::Crc32 => eval_builtin_crc32(args, context, scope, values),
-            Self::Ctype => match name {
-                "ctype_alnum" => eval_builtin_ctype_alnum(args, context, scope, values),
-                "ctype_alpha" => eval_builtin_ctype_alpha(args, context, scope, values),
-                "ctype_digit" => eval_builtin_ctype_digit(args, context, scope, values),
-                "ctype_space" => eval_builtin_ctype_space(args, context, scope, values),
-                _ => Err(EvalStatus::RuntimeFatal),
-            },
+            Self::Ctype => eval_builtin_ctype_named(name, args, context, scope, values),
             Self::Deg2rad => eval_builtin_deg2rad(args, context, scope, values),
             Self::Exp => eval_builtin_exp(args, context, scope, values),
             Self::Gmp => eval_builtin_gmp_expr_call(name, args, context, scope, values),
@@ -463,6 +471,9 @@ impl EvalDirectHook {
             Self::NetworkEnv => eval_builtin_network_env_call(name, args, context, scope, values),
             Self::Pcntl => eval_builtin_pcntl_expr_call(name, args, context, scope, values),
             Self::Fileinfo => eval_builtin_fileinfo_expr_call(name, args, context, scope, values),
+            Self::Locale => eval_builtin_locale_expr_call(name, args, context, scope, values),
+            Self::Tidy => eval_builtin_tidy_expr_call(name, args, context, scope, values),
+            Self::Filter => eval_builtin_filter_expr_call(name, args, context, scope, values),
             Self::Xml => eval_builtin_xml_expr_call(name, args, context, scope, values),
             Self::NumberFormat => eval_builtin_number_format(args, context, scope, values),
             Self::Openssl => {
@@ -486,6 +497,9 @@ impl EvalDirectHook {
             Self::PregReplaceCallback => {
                 eval_builtin_preg_replace_callback(args, context, scope, values)
             }
+            Self::PregGrep => eval_builtin_preg_grep(args, context, scope, values),
+            Self::PregLastError => eval_builtin_preg_last_error(args, values),
+            Self::PregLastErrorMsg => eval_builtin_preg_last_error_msg(args, values),
             Self::PregSplit => eval_builtin_preg_split(args, context, scope, values),
             Self::BufferFree => eval_builtin_buffer_free(args, context, scope, values),
             Self::BufferLen => eval_builtin_buffer_len(args, context, scope, values),
@@ -512,6 +526,7 @@ impl EvalDirectHook {
             Self::PtrWriteString => eval_builtin_ptr_write_string(args, context, scope, values),
             Self::Sin => eval_builtin_sin(args, context, scope, values),
             Self::Sinh => eval_builtin_sinh(args, context, scope, values),
+            Self::Addcslashes => eval_builtin_addcslashes(args, context, scope, values),
             Self::Slashes => match name {
                 "addslashes" => eval_builtin_addslashes(args, context, scope, values),
                 "stripslashes" => eval_builtin_stripslashes(args, context, scope, values),
@@ -550,6 +565,7 @@ impl EvalDirectHook {
             Self::StringSplitJoin => match name {
                 "explode" => eval_builtin_explode(args, context, scope, values),
                 "implode" => eval_builtin_implode(args, context, scope, values),
+                "join" => eval_builtin_join(args, context, scope, values),
                 _ => Err(EvalStatus::RuntimeFatal),
             },
             Self::StreamBoolPredicate => match name {

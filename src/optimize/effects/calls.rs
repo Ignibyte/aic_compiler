@@ -31,7 +31,12 @@ pub(in crate::optimize) fn function_call_effect(name: &str, args: &[Expr]) -> Ef
             if let Some((callback_index, intrinsic_effects)) = builtin_callback_effects(def) {
                 let callback_effect = args
                     .get(callback_index)
-                    .map(expr_call_effect)
+                    .map(|callback| {
+                        // The builtin binds each runtime value through the callable invoker's
+                        // scalar checks, exactly as a call through a callable value does.
+                        expr_call_effect(callback)
+                            .combine(super::callable_value_binding_effect(callback, args))
+                    })
                     .unwrap_or_else(conservative_call_effect);
                 return Effect::from_eir(intrinsic_effects).combine(callback_effect);
             }
@@ -47,6 +52,30 @@ pub(in crate::optimize) fn function_call_effect(name: &str, args: &[Expr]) -> Ef
     } else {
         effect
     }
+}
+
+/// Returns whether binding a builtin's runtime values to the callback's parameters can throw.
+///
+/// The builtin passes container elements whose types are only known at run time, so a declared
+/// non-nullable `int`/`float`/`string`/`bool` parameter can reject one with `TypeError` even
+/// when the callback body is pure. Only a closure literal's parameters are visible here; a
+/// builtin's first-class callable is never checked, and any other callback (a user function's
+/// first-class callable, an alias) is assumed to declare one.
+pub(super) fn callback_binding_may_throw(callback: &Expr) -> bool {
+    let params = match &callback.kind {
+        ExprKind::Closure { params, .. } => params,
+        // A builtin bound as a callback keeps its own argument rules: the runtime check only
+        // covers user callables (a user function cannot reuse a builtin's name).
+        ExprKind::FirstClassCallable(CallableTarget::Function(name)) => {
+            return crate::builtins::registry::lookup(name.as_str()).is_none();
+        }
+        _ => return true,
+    };
+    params.iter().any(|(_, hint, default, by_ref)| {
+        !*by_ref
+            && matches!(hint, Some(TypeExpr::Int | TypeExpr::Float | TypeExpr::Str | TypeExpr::Bool))
+            && !matches!(default, Some(Expr { kind: ExprKind::Null, .. }))
+    })
 }
 
 /// Returns the callback operand and callback-free intrinsic effects for a typed runtime builtin.
@@ -114,14 +143,18 @@ fn semantic_optimizer_arg_types(
         .collect()
 }
 
-/// Computes the effect for a closure body by delegating to `block_effect`.
-pub(super) fn closure_body_call_effect(
-    params: &[(String, Option<TypeExpr>, Option<Expr>, bool)],
-    return_type: &Option<TypeExpr>, body: &[Stmt],
-) -> Effect {
+/// Computes a closure body's effect with its own reference parameters and captures in scope.
+fn closure_body_call_effect(callee: &Expr) -> Option<Effect> {
+    let ExprKind::Closure { params, return_type, body, variadic, variadic_by_ref,
+        captures, capture_refs, by_ref_return, .. } = &callee.kind else { return None; };
+    let mut references = reference_parameter_names(params, variadic.as_deref(), *variadic_by_ref);
+    references.extend(capture_refs.iter().cloned());
+    let values = closure_value_binding_names(params, captures, capture_refs,
+        variadic.as_deref(), *variadic_by_ref);
     let facts = ReturnBoundaryFacts::new(return_type.as_ref(),
         params.iter().map(|(name, hint, ..)| (name.as_str(), hint.as_ref())), body);
-    with_return_boundary_facts(Some(&facts), || block_effect(body))
+    Some(with_return_boundary_facts(Some(&facts), || with_reference_value_scope(values, ||
+        with_reference_parameter_scope(*by_ref_return, references, || block_effect(body)))))
 }
 
 /// Computes the effect for an expression that may be called at runtime.
@@ -131,9 +164,9 @@ pub(super) fn closure_body_call_effect(
 /// - `Closure` → delegates to `closure_body_call_effect`
 /// - All other expressions → conservatively returns an observable, throwing call barrier
 pub(in crate::optimize) fn expr_call_effect(callee: &Expr) -> Effect {
+    if let Some(effect) = closure_body_call_effect(callee) { return effect; }
     match &callee.kind {
         ExprKind::FirstClassCallable(target) => callable_target_call_effect(target),
-        ExprKind::Closure { params, return_type, body, .. } => closure_body_call_effect(params, return_type, body),
         ExprKind::Variable(name) => callable_alias_effect(name),
         _ => conservative_call_effect(),
     }
@@ -170,13 +203,9 @@ pub(super) fn callable_target_call_effect(target: &CallableTarget) -> Effect {
 
 /// Returns the effect for a closure alias expression, if the expression is a closure.
 ///
-/// For `ExprKind::Closure`, returns `Some(closure_body_call_effect(body))`. For all other
-/// variants, returns `None`.
+/// Shares the same lexical reference scope as direct closure-call summaries.
 pub(super) fn closure_alias_effect(expr: &Expr) -> Option<Effect> {
-    match &expr.kind {
-        ExprKind::Closure { params, return_type, body, .. } => Some(closure_body_call_effect(params, return_type, body)),
-        _ => None,
-    }
+    closure_body_call_effect(expr)
 }
 
 /// Merges a collection of optional call effects into a single optional effect.

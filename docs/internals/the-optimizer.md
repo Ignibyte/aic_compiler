@@ -357,7 +357,7 @@ if (true) {
 
 After pruning and normalization, the dead branch disappears entirely. The final dead-code pass then has less structural noise to inspect, and codegen never emits the `pow` path.
 
-`examples/exception-routing/` shows the exception-aware side on a whole program: an order pipeline with a ten-class exception hierarchy writes ten `catch` clauses, and four of them can never run (a handler disjoint from everything the `try` can throw, a handler that cannot match a narrowed `throw $e`, a parent clause after handlers for all of its thrown children, and a child clause shadowed by its parent). `elephc --emit-ir examples/exception-routing/main.php` keeps six handlers, and the two classes and two functions that only the dead clauses referenced never reach EIR, because declaration reachability (Pass 6) runs after this pass.
+`examples/exception-routing/` shows the exception-aware side on a whole program: an order pipeline with a ten-class exception hierarchy writes ten `catch` clauses, and four of them can never run (a handler disjoint from everything the `try` can throw, a handler that cannot match a narrowed `throw $e`, a parent clause after handlers for all of its thrown children, and a child clause shadowed by its parent). `elephc build --emit-ir examples/exception-routing/main.php` keeps six handlers, and the two classes and two functions that only the dead clauses referenced never reach EIR, because declaration reachability (Pass 6) runs after this pass.
 
 AST-only optimizer entry points seed the standard SPL exception parent tree from the same table as the checker. This lets an `Exception` handler shadow a later `RuntimeException` handler even without checker metadata, while explicit source or checker hierarchy facts remain authoritative.
 
@@ -838,7 +838,7 @@ temporary fails CI even when functional output stays correct.
 
 `tests/codegen/perf_regressions.rs` adds opt-in wall-clock ceilings for the same
 paths. It is ignored by default because runner speed varies; run it explicitly with
-`cargo test --test codegen_tests perf_regressions -- --ignored` (use a release
+`cargo test --test codegen_tests_core perf_regressions -- --ignored` (use a release
 build locally for the closest numbers). The ceilings are deliberately loose and
 catch order-of-magnitude regressions rather than small timing noise.
 
@@ -899,7 +899,7 @@ handlers after every instruction) are skipped.
 Loop descriptor hoisting also accepts reviewed box operations whose complete
 value graph contains only integers and floats. `buffer_access/numeric.rs` reuses
 the shared numeric-domain proof for checked add/subtract/multiply, numeric
-increment/decrement, ordered comparisons, scalar casts, boxing and ownership
+increment/decrement, numeric `min()`/`max()` selections, ordered comparisons, scalar casts, boxing and ownership
 operations. A boxed local's stores and cleanup qualify only when every writer
 is numeric, every read has a dominating initialization, and the slot cannot
 escape by reference. Thus `$found++` and `$sum += $b[$i]` can keep one descriptor
@@ -968,6 +968,14 @@ forms. This preserves reuse of an address checked before the loop by an
 equivalent access in the body, including when its property handle was already
 cached outside the loop. Remaining straight-line descriptors are shared after
 loop resolution.
+
+A packed element-view local qualifies too. `$p = $points[$i]` stores the record's raw
+address, which is neither retained nor released, so the store is on the loop allowlist
+like a store of any scalar local. `buffer_access/element_views.rs` then forwards that
+address to the reads of the non-escaping view slot in the same block, and the view loop
+reaches the instructions of the direct `$points[$i]->x` spelling: one preheader
+descriptor, one record address per iteration and no read of the view slot. A view whose
+slot a by-reference alias can rewrite keeps its reads.
 
 Inside a rewritten loop, packed `buffer_get_resolved` instructions with the same
 descriptor and index compute the same record address, so a dominated access
@@ -1493,6 +1501,17 @@ operation, the final integer cast, and removable `Release` instructions into
 `ICheckedNumericChainToInt`; its in-range path stays in i64 registers, while the
 first signed overflow promotes the exact accumulator and operand, finishes the
 remaining suffix in double, and then uses the existing PHP float-to-int conversion.
+
+Before that range proof, `RawPromotableLoop` copies a straight-line loop whose
+accumulators and counters are still mixed only because add, subtract, or multiply may
+overflow. The copy keeps those locals in `I64` until a signed overflow, then keeps each
+promoted local as a raw float for the rest of the loop. A float is boxed only at the
+exit. The original mixed loop remains for a seed that is not an integer.
+
+`LazyBoxedAccumulator` then handles accumulators in loops of any other shape. It keeps a
+raw integer companion and a tag next to the mixed local, runs updates and compares on the
+companion while every operand is an int, and boxes the value only before something else
+reads the local.
 Per-block constant folding then collapses
 operations whose operands are all compile-time constants (`5 * 5` → `25`,
 `0 < 5` → `true`) into a single constant — which, composed with the peephole's

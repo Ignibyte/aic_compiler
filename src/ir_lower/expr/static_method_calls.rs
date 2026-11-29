@@ -17,8 +17,59 @@ pub(super) fn lower_static_method_call(
     args: &[Expr],
     expr: &Expr,
 ) -> LoweredValue {
+    lower_static_method_call_bound(ctx, receiver, method, args, expr, None, StaticCallBinding::Lexical)
+}
+
+/// Lowers `$object->staticMethod()` through the statically named `receiver`.
+///
+/// The receiver value travels as operand zero so codegen can read the object's runtime
+/// class id and bind `static` to it; the call itself still has no `$this`.
+pub(super) fn lower_object_static_method_call(
+    ctx: &mut LoweringContext<'_, '_>,
+    object: crate::ir::ValueId,
+    receiver: &StaticReceiver,
+    method: &str,
+    args: &[Expr],
+    expr: &Expr,
+) -> LoweredValue {
+    lower_static_method_call_bound(
+        ctx, receiver, method, args, expr, Some(object), StaticCallBinding::Lexical,
+    )
+}
+
+/// How a static call binds its receiver class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StaticCallBinding<'a> {
+    /// The receiver as written; a late-bound call to a private method may still dispatch.
+    Lexical,
+    /// The receiver's own method, already chosen by a called-class dispatch.
+    Resolved,
+    /// The named receiver's method, with `static` forwarded from the caller's called class.
+    Forwarded,
+    /// The named receiver's instance method, called on `$this` without virtual dispatch.
+    ForwardedThis,
+    /// `static::m()` to the scope's private method, where codegen picks among same-signature
+    /// redeclarations by called class (`Class=id,id;Class=id`, see `private_late_static_calls`).
+    Dispatched(&'a str),
+}
+
+/// Shared static-call lowering with an optional object receiver for late static binding.
+pub(super) fn lower_static_method_call_bound(
+    ctx: &mut LoweringContext<'_, '_>,
+    receiver: &StaticReceiver,
+    method: &str,
+    args: &[Expr],
+    expr: &Expr,
+    object_receiver: Option<crate::ir::ValueId>,
+    binding: StaticCallBinding<'_>,
+) -> LoweredValue {
     // `Closure::bind($closure, $newThis [, $scope])` is the static form of bindTo.
     if let StaticReceiver::Named(name) = receiver {
+        if name.trim_start_matches('\\') == "Closure"
+            && (method == crate::parser::ast::DYNAMIC_CALLABLE_FACTORY || php_symbol_key(method) == "fromcallable")
+        {
+            return super::dynamic_callable_factory::lower(ctx, args, method, expr);
+        }
         if name.trim_start_matches('\\') == "Closure"
             && php_symbol_key(method) == "bind"
             && !args.is_empty()
@@ -27,9 +78,18 @@ pub(super) fn lower_static_method_call(
         }
     }
 
+    if binding == StaticCallBinding::Lexical {
+        if let Some(call) = super::private_late_static_calls::try_lower_private_late_static_call(
+            ctx, receiver, method, args, expr, object_receiver,
+        ) {
+            return call;
+        }
+    }
     let magic_args;
-    let (dispatch_method, call_args) = if let Some(args) =
-        magic_static_call_dispatch_args(ctx, receiver, method, args, expr.span)
+    let (dispatch_method, call_args) = if let Some(args) = (binding
+        != StaticCallBinding::ForwardedThis)
+        .then(|| magic_static_call_dispatch_args(ctx, receiver, method, args, expr.span))
+        .flatten()
     {
         magic_args = args;
         ("__callStatic", magic_args.as_slice())
@@ -57,10 +117,18 @@ pub(super) fn lower_static_method_call(
         }
     }
     let late_static_overrides = late_static_diverging_overrides(ctx, receiver, dispatch_method);
-    let sig = static_method_implementation_signature(ctx, receiver, dispatch_method)
-        .or_else(|| lexical_instance_static_call_signature(ctx, receiver, dispatch_method))
-        .cloned()
-        .map(|sig| widen_late_static_override_params(sig, &late_static_overrides));
+    let sig = if binding == StaticCallBinding::ForwardedThis {
+        // A subclass inherits the scope's private static method into its static tables, so
+        // the instance method `$this` runs is looked up among the instance methods only.
+        static_receiver_class_name(ctx, receiver).and_then(|class_name| {
+            class_method_signature(ctx, &class_name, &php_symbol_key(dispatch_method))
+        })
+    } else {
+        static_method_implementation_signature(ctx, receiver, dispatch_method)
+            .or_else(|| lexical_instance_static_call_signature(ctx, receiver, dispatch_method))
+    }
+    .cloned()
+    .map(|sig| widen_late_static_override_params(sig, &late_static_overrides));
     // The result type and the alias summary are decided by the receiver and the method alone, so
     // they are resolved up front: the reference lease and the ordinary owned result both need
     // their staging published BEFORE any argument expression runs, and the result staging has to
@@ -76,8 +144,16 @@ pub(super) fn lower_static_method_call(
             }
         });
     let late_static_receiver_type = static_late_binding_receiver_type_for_ir(ctx, receiver);
+    let late_static_return = if binding == StaticCallBinding::ForwardedThis {
+        static_receiver_class_name(ctx, receiver).and_then(|class_name| {
+            ctx.classes.get(&class_name)?.late_static_method_returns
+                .get(&php_symbol_key(dispatch_method)).cloned()
+        })
+    } else {
+        static_method_late_static_return_for_ir(ctx, receiver, dispatch_method)
+    };
     let result_type = match (
-        static_method_late_static_return_for_ir(ctx, receiver, dispatch_method),
+        late_static_return,
         late_static_receiver_type.as_deref(),
     ) {
         (Some(return_type), Some(receiver_type)) => {
@@ -91,13 +167,18 @@ pub(super) fn lower_static_method_call(
     } else {
         result_type
     };
-    let return_alias = static_method_return_arg_alias(ctx, receiver, dispatch_method);
+    let return_alias = if binding == StaticCallBinding::ForwardedThis {
+        ReturnArgAlias::Unknown
+    } else {
+        static_method_return_arg_alias(ctx, receiver, dispatch_method)
+    };
     // A by-reference-returning static method transfers a lease that must outlive this caller's
     // argument cleanup, so its staging is published before the arguments are evaluated.
     let reference_staging = begin_reference_return_call(ctx, sig.as_ref(), expr.span);
     let result_staging = prepublish_user_call_result(
         ctx, sig.as_ref(), &return_alias, &result_type, expr.span,
     );
+    let reference_property_guard_mark = ctx.reference_property_guards.len();
     begin_call_argument_evaluation(ctx);
     if dispatch_method == method {
         let late_bound = matches!(receiver, StaticReceiver::Static);
@@ -109,6 +190,10 @@ pub(super) fn lower_static_method_call(
             name_argument_callee(ctx, callee);
         }
     }
+    ctx.call_argument_evaluation_scopes
+        .last_mut()
+        .expect("call argument scope")
+        .live_property_reference_arguments = !call_args.iter().any(is_spread_arg);
     let ref_place_rewrite = sig.as_ref().and_then(|signature| {
         ref_place_args::rewrite_typed_property_ref_args(ctx, signature, call_args)
     });
@@ -117,14 +202,37 @@ pub(super) fn lower_static_method_call(
         .map_or(call_args, |rewrite| rewrite.args.as_slice());
     let callee_description = static_receiver_class_name(ctx, receiver)
         .unwrap_or_else(|| receiver_name(receiver).to_string());
-    let previous_description = ctx
-        .call_description
-        .replace(format!("{callee_description}::{dispatch_method}"));
+    let previous_description = ctx.call_description.replace(
+        super::scalar_param_guards::method_guard_description(ctx, &callee_description, dispatch_method, true),
+    );
+    let previous_call_site = ctx.call_site_span.replace(expr.span);
     let operands = lower_args_with_signature(ctx, sig.as_ref(), call_args);
     ctx.call_description = previous_description;
+    ctx.call_site_span = previous_call_site;
     let mut operands =
         coerce_int_backed_enum_string_argument(ctx, receiver, dispatch_method, operands, expr);
-    let name = format!("{}::{}", receiver_name(receiver), dispatch_method);
+    // `from()`/`tryFrom()` initialize a backed enum: the constants php-src has not evaluated
+    // yet are evaluated, after the argument.
+    // `self::`/`static::` name the enum whose method is being lowered.
+    if matches!(php_symbol_key(dispatch_method).as_str(), "from" | "tryfrom") {
+        if let Some(enum_name) = static_receiver_class_name(ctx, receiver) {
+            emit_backed_enum_initialization(ctx, &enum_name, expr.span);
+        }
+    }
+    emit_deprecated_enum_case_notice(ctx, receiver, dispatch_method);
+    let name = match (object_receiver, binding) {
+        (Some(_), _) => format!("@object@{}::{}", receiver_name(receiver), dispatch_method),
+        (None, StaticCallBinding::Forwarded) => {
+            format!("@forward@{}::{}", receiver_name(receiver), dispatch_method)
+        }
+        (None, StaticCallBinding::ForwardedThis) => {
+            format!("@this@{}::{}", receiver_name(receiver), dispatch_method)
+        }
+        (None, StaticCallBinding::Dispatched(arms)) => {
+            format!("@late@{arms}@{}::{}", receiver_name(receiver), dispatch_method)
+        }
+        (None, _) => format!("{}::{}", receiver_name(receiver), dispatch_method),
+    };
     let data = ctx.intern_string(&name);
     let evaluation_intermediates = finish_call_argument_evaluation(ctx, &mut operands);
     let roots = root_user_call_operands(
@@ -135,9 +243,19 @@ pub(super) fn lower_static_method_call(
         &result_type,
         expr.span,
     );
+    super::object_construction::publish_static_constructor_call_strictness(
+        ctx,
+        receiver,
+        dispatch_method,
+        expr.span,
+    );
+    let mut call_operands = operands.clone();
+    if let Some(object) = object_receiver {
+        call_operands.insert(0, object);
+    }
     let call = ctx.emit_value(
         Op::StaticMethodCall,
-        operands.clone(),
+        call_operands,
         Some(Immediate::Data(data)),
         result_type,
         Op::StaticMethodCall.default_effects(),
@@ -148,6 +266,11 @@ pub(super) fn lower_static_method_call(
         ctx, call, sig.as_ref(), reference_staging.as_ref(), expr.span,
     );
     stage_call_result(ctx, result_staging.as_ref(), call, expr.span);
+    super::enum_argument_guards::drain_reference_property_guards(
+        ctx,
+        reference_property_guard_mark,
+        expr.span,
+    );
     release_owned_call_arg_temporaries_with_roots(
         ctx,
         &operands,
@@ -240,6 +363,47 @@ pub(super) fn static_late_binding_receiver_type_for_ir(
         StaticReceiver::Self_ | StaticReceiver::Static | StaticReceiver::Parent => {
             ctx.current_class.clone()
         }
+    }
+}
+
+/// Raises the case-table deprecation when `cases()`, `from()` or `tryFrom()` first
+/// materializes an enum whose backing value read `MT_RAND_PHP`.
+///
+/// php-src evaluates the whole case table for these calls, so the notice fires there just
+/// like a direct case fetch and shares the same once-per-declaration guard.
+pub(super) fn emit_deprecated_enum_case_notice(
+    ctx: &mut LoweringContext<'_, '_>,
+    receiver: &StaticReceiver,
+    method: &str,
+) {
+    if !matches!(php_symbol_key(method).as_str(), "cases" | "from" | "tryfrom") {
+        return;
+    }
+    let enum_name = match receiver {
+        StaticReceiver::Named(name) => name.trim_start_matches('\\').to_string(),
+        StaticReceiver::Self_ | StaticReceiver::Static => match ctx.current_class.clone() {
+            Some(class_name) => class_name,
+            None => return,
+        },
+        StaticReceiver::Parent => {
+            let parent = ctx
+                .current_class
+                .as_ref()
+                .and_then(|class_name| ctx.classes.get(class_name))
+                .and_then(|info| info.parent.clone());
+            let Some(parent) = parent else { return };
+            parent
+        }
+        StaticReceiver::Generic(_) => return,
+    };
+    let declaration_span = ctx.enums.get(enum_name.trim_start_matches('\\')).and_then(|info| {
+        info.cases
+            .iter()
+            .find(|case| case.deprecated_mt_rand_php)
+            .and_then(|case| case.span)
+    });
+    if let Some(span) = declaration_span {
+        super::constants::emit_mt_rand_php_deprecation(ctx, span, span);
     }
 }
 
@@ -356,7 +520,10 @@ pub(super) fn lower_static_method_descriptor_call(
     let descriptor = lower_first_class_callable(ctx, &target, expr);
     let (descriptor, descriptor_owner) = root_owned_call_operand(ctx, descriptor, expr.span);
     let mut operands = vec![descriptor.value];
+    let reference_property_guard_mark = ctx.reference_property_guards.len();
     operands.extend(lower_args_with_signature(ctx, wrapper_sig.as_ref(), args));
+    let conversion_roots =
+        root_unpublished_argument_conversions(ctx, &mut operands[1..], expr.span);
     let result = emit_descriptor_invoker_value(
         ctx,
         Op::ExprCall,
@@ -366,6 +533,14 @@ pub(super) fn lower_static_method_descriptor_call(
         expr.span,
     );
     stage_call_result(ctx, result_staging.as_ref(), result, expr.span);
+    for slot in conversion_roots.into_iter().rev() {
+        retire_owned_call_operand(ctx, slot, expr.span);
+    }
+    super::enum_argument_guards::drain_reference_property_guards(
+        ctx,
+        reference_property_guard_mark,
+        expr.span,
+    );
     if let Some(slot) = descriptor_owner {
         retire_owned_call_operand(ctx, slot, expr.span);
     }
@@ -493,6 +668,9 @@ pub(super) fn static_method_implementation_signature<'a>(
 }
 
 /// Returns the declared result type for a static method call before its arguments are lowered.
+///
+/// A `static::m()` that dispatches over redeclarations of a private method answers the joined
+/// type its dispatch stores (`private_late_static_calls`).
 pub(in crate::ir_lower) fn static_method_call_expr_type_for_ir(
     ctx: &LoweringContext<'_, '_>,
     receiver: &StaticReceiver,
@@ -501,6 +679,16 @@ pub(in crate::ir_lower) fn static_method_call_expr_type_for_ir(
     if late_static_diverging_overrides(ctx, receiver, method).iter().any(|diverging| diverging.returns) {
         return Some(PhpType::Mixed);
     }
+    super::private_late_static_calls::private_late_static_result_type(ctx, receiver, method)
+        .or_else(|| lexical_static_method_call_expr_type_for_ir(ctx, receiver, method))
+}
+
+/// Returns the result type of the static method `receiver` names, without late-bound dispatch.
+pub(super) fn lexical_static_method_call_expr_type_for_ir(
+    ctx: &LoweringContext<'_, '_>,
+    receiver: &StaticReceiver,
+    method: &str,
+) -> Option<PhpType> {
     let nominal = static_method_implementation_signature(ctx, receiver, method)
         .or_else(|| lexical_instance_static_call_signature(ctx, receiver, method))
         .map(|signature| normalize_value_php_type(crate::types::eir_value_php_type(&signature.return_type)))?;
@@ -552,5 +740,16 @@ pub(crate) fn static_receiver_class_name(
             let current = ctx.current_class.as_deref()?;
             ctx.classes.get(current).and_then(|class_info| class_info.parent.clone())
         }
+    }
+}
+
+/// Raises the deprecations of initializing backed enum `enum_name`, which php-src does on
+/// `from()`/`tryFrom()` and on the first fetch of any of its constants or cases: every constant
+/// of the enum it has not evaluated yet is evaluated.
+pub(super) fn emit_backed_enum_initialization(ctx: &mut LoweringContext<'_, '_>, enum_name: &str, span: crate::span::Span) {
+    let enum_name = enum_name.trim_start_matches('\\');
+    let backed = ctx.enums.get(enum_name).is_some_and(|info| info.backing_type.is_some());
+    if backed && crate::ir_lower::property_default_errors::class_initialization_reports(ctx, enum_name) {
+        crate::ir_lower::property_default_errors::emit_initialization_deprecations(ctx, enum_name, span);
     }
 }

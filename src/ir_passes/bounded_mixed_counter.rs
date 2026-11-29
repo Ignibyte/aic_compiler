@@ -275,6 +275,7 @@ impl CounterProof {
                         _ => return None,
                     },
                     Some(Immediate::LocalSlotPair { first, second })
+                    | Some(Immediate::PropertyRefCell { first, second, .. })
                         if slots.contains(&first) || slots.contains(&second) =>
                     {
                         return None
@@ -326,7 +327,7 @@ impl CounterProof {
                     }
                     // A declared scalar argument check only reads the value, and its lowering
                     // accepts the raw integer a proven counter becomes.
-                    Op::ScalarArgumentGuard => {}
+                    Op::ScalarParamGuard | Op::ScalarArgumentGuard => {}
                     // The lowering replay may already have narrowed the bound test while the
                     // slot was still integer; the range proof below keeps that test justified.
                     Op::ICmp => {}

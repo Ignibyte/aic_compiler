@@ -34,6 +34,8 @@ pub(super) fn lower_reflection_class_new_instance(
         &result_type,
         expr.span,
     );
+    let class_name_pins = pin_in_flight_owners(ctx, &[class_name.value], expr.span);
+    let reference_property_guard_mark = ctx.reference_property_guards.len();
     begin_call_argument_evaluation(ctx);
     let mut arg_values = lower_args_with_signature(ctx, constructor_sig.as_ref(), &args);
     let evaluation_intermediates = finish_call_argument_evaluation(ctx, &mut arg_values);
@@ -47,15 +49,27 @@ pub(super) fn lower_reflection_class_new_instance(
     );
     let mut operands = vec![class_name.value];
     operands.extend(arg_values.iter().copied());
+    // Reflection invokes the constructor as an internal caller: php-src keeps coercive
+    // binding there even when the file calling `newInstance*` declared strict_types.
+    crate::ir_lower::expr::object_construction::publish_call_strictness_value(
+        ctx,
+        expr.span,
+        false,
+    );
     let object = ctx.emit_value(
         Op::DynamicObjectNewMixed,
         operands,
-        None,
+        Some(Immediate::ReflectionConstruction),
         result_type,
         Op::DynamicObjectNewMixed.default_effects(),
         Some(expr.span),
     );
     stage_call_result(ctx, result_staging.as_ref(), object, expr.span);
+    super::enum_argument_guards::drain_reference_property_guards(
+        ctx,
+        reference_property_guard_mark,
+        expr.span,
+    );
     release_owned_call_arg_temporaries_with_roots(
         ctx,
         &arg_values,
@@ -66,6 +80,10 @@ pub(super) fn lower_reflection_class_new_instance(
         expr.span,
     );
     retire_call_argument_intermediates(ctx, &evaluation_intermediates);
+    unpin_in_flight_owners(ctx, class_name_pins, expr.span);
+    if ctx.value_is_owning_temporary(class_name) {
+        crate::ir_lower::ownership::release_if_owned(ctx, class_name, Some(expr.span));
+    }
     take_prepublished_call_result(ctx, result_staging, object, expr.span)
 }
 
@@ -86,6 +104,7 @@ pub(super) fn lower_reflection_class_new_instance_args(
 /// Lowers `ReflectionClass::newInstanceWithoutConstructor()` to constructorless allocation.
 pub(super) fn lower_reflection_class_new_instance_without_constructor(
     ctx: &mut LoweringContext<'_, '_>,
+    object_expr: Option<&Expr>,
     object: LoweredValue,
     args: &[Expr],
     expr: &Expr,
@@ -93,15 +112,56 @@ pub(super) fn lower_reflection_class_new_instance_without_constructor(
     if !args.is_empty() {
         return lower_reflection_class_new_instance_without_constructor_unsupported(ctx, expr);
     }
+    if let Some(class_name) = object_expr.and_then(|object| reflection_class_reflected_class(ctx, object)) {
+        if is_final_internal_class(&class_name) {
+            let message = format!(
+                "Class {} is an internal class marked as final that cannot be instantiated without invoking its constructor",
+                class_name.trim_start_matches('\\')
+            );
+            let exception = Expr::new(
+                ExprKind::NewObject {
+                    class_name: Name::unqualified("ReflectionException"),
+                    args: vec![Expr::new(ExprKind::StringLiteral(message), expr.span)],
+                },
+                expr.span,
+            );
+            let placeholder = lower_null(ctx, expr);
+            let exception = lower_expr(ctx, &exception);
+            ctx.builder.terminate(Terminator::Throw {
+                value: exception.value,
+            });
+            // A value-context call still lowers the surrounding expression. Continue in an
+            // unreachable block so the caller has a well-formed insertion point.
+            let unreachable = ctx
+                .builder
+                .create_named_block("reflection_without_constructor_unreachable", Vec::new());
+            ctx.builder.position_at_end(unreachable);
+            return placeholder;
+        }
+    }
     let class_name = lower_property_get_from_value(ctx, object, "__name", Op::PropGet, expr);
-    ctx.emit_value(
+    let pins = pin_in_flight_owners(ctx, &[class_name.value], expr.span);
+    let result = ctx.emit_value(
         Op::DynamicObjectNewWithoutConstructorMixed,
         vec![class_name.value],
         None,
         PhpType::Mixed,
         Op::DynamicObjectNewWithoutConstructorMixed.default_effects(),
         Some(expr.span),
-    )
+    );
+    unpin_in_flight_owners(ctx, pins, expr.span);
+    if ctx.value_is_owning_temporary(class_name) {
+        crate::ir_lower::ownership::release_if_owned(ctx, class_name, Some(expr.span));
+    }
+    result
+}
+
+/// Returns whether `class_name` is one of the contract's internal-final classes.
+fn is_final_internal_class(class_name: &str) -> bool {
+    let key = php_symbol_key(class_name.trim_start_matches('\\'));
+    elephc_builtin_contract::INTERNAL_FINAL_CLASSES
+        .iter()
+        .any(|name| php_symbol_key(name) == key)
 }
 
 /// Lowers live static-property value access for statically-known `ReflectionClass` calls.

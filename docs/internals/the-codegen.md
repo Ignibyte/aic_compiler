@@ -14,6 +14,129 @@ Codegen is a single EIR pipeline. The checked and optimized AST is always
 lowered into EIR, IR passes run over that module, and `src/codegen/` emits the
 user assembly for the selected target.
 
+Final symbol-visibility processing consumes the owned user assembly buffer and
+appends its directives in place. ELF hidden symbols and Mach-O private externs
+retain their first-declaration order, export allowlists and linker-supplied
+internals. Reusing reserved capacity avoids allocating another copy of the
+complete assembly body during executable and library finalization.
+
+Dynamic operators with boxed operands share a synthetic EIR function per operator
+when internal object handlers are available. Scalar counterparts use the ordinary
+boxing conversion; source expressions are evaluated before the call and their
+owners remain rooted until it returns. Each helper lowers the existing native
+handler precedence and scalar fallback once. This prevents an opaque eval catalog
+from copying the same operator graph into every prelude function. Typed scalar
+operations and statically selected object handlers retain their direct paths.
+The helpers use compiler-only names and are excluded from PHP function and
+callable inventories. They pass through the same normalization, effect analysis,
+optimization and target-aware codegen as other EIR functions.
+Increment and decrement have separate helpers so PHP's string, boolean and null
+update rules remain distinct from arithmetic. Post-increment and post-decrement
+keep selecting the original value in the caller.
+
+Callable wrapper lowering reuses private module snapshots within one codegen run.
+Wrapper construction extends their literal pools while preserving the source
+functions and class metadata. An active snapshot stays outside the reusable pool
+until its wrapper has finished emitting, so nested wrappers have independent data
+IDs. This avoids cloning all source EIR bodies for every builtin wrapper.
+The same module-scoped state caches source-body PCNTL signal flags and backtrace
+requirements. Function contexts and frame setup reuse those immutable facts instead
+of rescanning every source instruction for each emitted function. Literal-only
+wrapper snapshots preserve the cached body graph; generated runtime requirements
+remain tracked separately during emission.
+
+Callable declaration lookup shares a per-emission index for functions, closures,
+externs and public include groups. Emitted class-method membership uses the same
+immutable source inventory, keyed by exact class spelling, normalized PHP method
+name and static or instance kind. The lookup retains the previous scanner's
+answers without rescanning all method bodies. Literal-only wrapper snapshots
+reuse these tables; a separate module emission starts with an empty index.
+
+Repeated literal-name property reads from boxed `Mixed` receivers share one
+synthetic EIR body per lexical class scope, exact property spelling and fetch
+mode. The helper borrows the already evaluated receiver and returns the ordinary
+owned Mixed result through normal frame and exception cleanup. It lowers the
+original literal `DynamicPropGet`, preserving declared slots, visibility, magic
+accessors, dynamic hashes and typed initialization. Single sites, quiet reads,
+property hook bodies and other input or result representations retain inline
+lowering. The helper inventory is prepared once per module emission, avoiding
+repeated large class-dispatch ladders in the assembly buffer.
+
+Repeated literal-name property writes on boxed receivers share helpers the same
+way, also keyed by the original value type. Borrowed, persistent and scalar
+values are retained by the inner store. An owned Mixed box that the inline store
+would adopt (no EIR release and no scoped cleanup) gets its own body whose
+parameter is owned, so the inner store adopts it exactly as inline, on every
+path. A magic `__set` only borrows its value, so the runtime write retires an
+adopted box once `__set` returns or throws. When the eval bridge is linked, the
+eval-object probe that runs before the native arms hands an adopted box back to
+them untouched.
+
+Literal property reads on known object receivers resolve the runtime class before
+selecting storage or magic accessors. For a dynamic name, the class-specific hash
+entry wins, including a stored null: the `MagicRead`, `MagicIsset`, `MagicEmpty`
+and `MagicProbe` runtime actions carry that class's hash offset and probe it
+first, so a lazy getter that caches its result as a property runs once. A miss
+follows PHP's accessor order. `isset()` and `empty()` consult `__isset`, while
+`??` (`MagicProbe`) asks `__isset` only when declared and then reads `__get`,
+reusing the boxed receiver's accessor arm and retiring its owned cell after the
+concrete result cast.
+
+Function-local references to named globals borrow the process symbol address through
+`LoadGlobalRefCell`, rather than promoting an uninitialized GlobalAlias frame slot.
+The boxed symbol owns its payload. A per-emission inventory over all function tables
+selects the existing persistent Mixed publisher for ordinary writes to referenced
+globals, keeping captured wrapper identity and publishing before payload retirement.
+This corrects local alias values, global rebinding, snapshots and destructor ordering;
+it does not implement the general `$GLOBALS` symbol-table view or indexed unset.
+
+Finite string-callable analysis keeps CFG local states sparse. An absent slot
+means unknown; joins retain a finite fact only when both predecessors have it,
+union their names and drop the fact when the finite-name budget is exceeded.
+Reference and opaque scope writes remove the affected facts. Exception-handler
+roots start unknown. This avoids allocating a locals-sized vector for every
+block while preserving open runtime callable dispatch.
+
+Runtime-selected native methods that need distinct argument plans select their
+concrete class in EIR before evaluating the arguments. This includes variadic
+collectors, surplus user-method arguments and missing methods handled by `__call`.
+Magic hooks receive the original method name and a boxed PHP array built through
+the shared argument-container lowering, preserving named and unpacked keys.
+Their array ABI stays generic even when a known call supplies homogeneous values.
+Receiver, argument-container and result owners participate in ordinary EIR
+unwind cleanup. A possible magic fallback also prevents inferring a common native
+return representation from explicitly declared methods alone.
+
+An explicitly declared indexed-array builder keeps its element contract when
+an append receives a physically boxed value with an exact checker proof. The
+checker records the declaration, current receiver element, and stable RHS variable
+type agreeing at that source point; conflicting visits disable the proof.
+The RHS must be definitely bound and free of global, static, reference, or eval
+aliasing that could invalidate its checked type.
+Lowering extracts proven scalar or callable values before
+array representation discovery considers widening the builder. Scalar casts
+produce the integer, float, boolean, or independent string result; callable
+unboxing retains its descriptor. Temporary source owners retire after extraction,
+while borrowed loop-local cells retain their existing lifetime.
+
+This matters for scalar hash `foreach` bindings, which remain boxed `Mixed` so
+the loop variable preserves each entry's runtime tag. Builtins such as
+`array_flip()` can produce integer values from keys that were statically typed
+as strings before a reindexing sort. The append converts only at the declared
+`array<T>` sink, keeping the builder's storage suitable for typed property stores
+and returns. Inferred builders and unknown, nullable, or differently typed append
+values keep their existing widening behavior.
+
+Literal scalar `settype()` updates on boxed locals use the ordinary EIR cast and
+assignment path, including hash `foreach` bindings. That path publishes the write
+to storage discovery and ownership cleanup, so loop backedges retain the actual
+runtime tag and replacing a string retires its previous owner. It also preserves
+boxed storage after a conversion narrows the logical value type, so consecutive
+`settype()` calls use the same cleanup path. The assignment path preserves
+the boxed value contract for static and reference-bound cells before conversion,
+and returns `true` after a
+successful conversion.
+
 Switch dispatch uses integer comparisons only for PHP integer subjects and labels.
 Other PHP values use loose equality, preserving boolean conversion, array comparison
 rules and object-to-number warnings. Float comparisons with null test numeric zero
@@ -41,12 +164,29 @@ the complete equality table then compares it with the updated operand. This also
 handles new strings, arrays, objects and Closure descriptors, including a second
 conversion warning or throw. Scalar conversion keeps the structural recursion depth.
 Closure descriptors use the shared warning helper's fixed class spelling in both
-the generic table and specialized Mixed/number comparisons. Implicit string and
-array callables use `CallableValueNew` instead of `FirstClassCallableNew`, retaining
-the same invocation descriptor and captures without PHP object identity. Numeric
+the generic table and specialized Mixed/number comparisons. Implicit string
+callables use `CallableValueNew` and implicit array callables `CallableArrayNew`
+instead of `FirstClassCallableNew`, retaining the same invocation descriptor and
+captures without PHP object identity; each also records its origin flag in the
+descriptor kind word (see "Callable descriptors and invokers"). Numeric
 comparison checks the descriptor's object handle before selecting Closure conversion;
 invocation target kinds alone do not distinguish these PHP value forms. Each global runtime
 entry explicitly branches to its shared body so linker section collection retains it.
+
+A declared `callable` reaches codegen as a boxed `Mixed` cell (see `DeclaredCallable` in the
+type checker guide). `Op::NormalizeCallable` with the `Immediate::DeclaredCallableNames` marker lowers it
+through `lower_elephc_normalize_callable` with `declared_callable_candidates` set, so the string
+dispatch only emits cases for the program's functions, its static methods and the recorded
+literal builtin names (`declared_callable_name_cases`, which skips a name whose prelude helpers
+are absent). The set is never widened, even when it yields no case. A runtime-selected
+builtin outside it misses; when `is_callable()` accepts the
+name, the miss throws a catchable `Error` naming it. A function entered from `eval()` tries the
+eval callback fallback first; a function that owns an eval context checks before it, since that
+context resolves every builtin. Only a
+value typed exactly `callable` carries the marker: a union such as `?callable` (stored as plain
+`Mixed`), a variadic element read through `foreach`, and a declared `callable` handed to a
+builtin callback (`__elephc_normalize_callable` for `array_map()` and `call_user_func()`, the boxed
+`usort()` path) normalize without it, through the open dynamic-call table.
 
 ## Pipeline Position
 
@@ -67,6 +207,7 @@ PHP source
   -> Parser
   -> Magic constants
   -> Conditional compilation
+  -> goto lowering
   -> Resolver / autoload
   -> NameResolver
   -> AST constant folding
@@ -168,7 +309,9 @@ checked arithmetic follows its runtime call ABI unless its entire lifetime is
 proven eligible for a frame-local cell.
 
 Loop-carried numeric locals must preserve an overflow-promoted float on later
-iterations. Lowering discovers integer reads of a final Mixed slot inside a
+iterations. `raw_promotable_loop` keeps eligible accumulators and counters in raw
+integers, then continues a promoted local as a raw float so later iterations observe
+that float. Lowering discovers integer reads of a final Mixed slot inside a
 cyclic region, then replays the body with Mixed storage from its first store.
 Constraints belong to individual storage bindings, so a name reused after
 `unset` retains its new representation. This decision is separate from the
@@ -224,6 +367,36 @@ condition `$divisor * $divisor <= $candidate`. Strict identity against a proven
 numeric partner is admitted on the same terms, including reads of the owning local
 as in `$value = $i * 4; if ($value !== 20)`. The product retains overflow-to-float
 semantics; this does not require or imply an integer range proof for either counter.
+A variadic `min()` / `max()` selection (`MixedMinMax`) over proven numeric operands is
+both an observation and a producer: two integer tags compare as integers, any float
+promotes both sides to doubles for the comparison only, and the winner's own tag and
+payload are copied into the result's cell. A two-argument selection is emitted inline; a
+longer one lends its operands to `__rt_mixed_min_max_select`, which carries php-src's
+comparison mode across the arguments, and copies the returned winner into the cell.
+`$sum += min($i, $count - 1)`, `max($a, $b, 2.5)` in a loop and a checked accumulator
+read by `max($total, 0)` after its loop therefore allocate nothing. The by-value
+assignment of such a selection (`$r = max($i, $f)`) is an observation too: its
+`MixedClone` copies the two words into the variable's own cell.
+
+A selection over operands that are not proven numeric (`mixed` parameters, array elements)
+cannot be a numeric cell, because a string or a bool may win. When its result is only read
+(by checked arithmetic, an ordered comparison, a scalar cast, `echo`, an
+assignment copy and its release) it gets a *guarded* cell instead: the lowering copies an
+integer or float winner into that frame cell and returns its address, and clones any other
+winner into an owned heap cell. Its users keep their generic lowering, which reads the
+value through the pointer either way, and the release helper ignores a pointer outside the
+managed heap. `$s += max($a, $b)` with `mixed` operands therefore allocates nothing when
+numbers win. A result that escapes (returned, stored, passed on) is always an owned
+`__rt_mixed_clone` of the winner, never the retained operand cell: a write through a
+reference to the operand's variable mutates that cell in place. A direct
+`echo` or `print` of a cell is an observation as well, because it runs the string cast's
+tag dispatch and writes the formatted number without retaining the cell.
+An array or hash key is also a numeric observation: `$arr[$j + 1]` and
+`$arr[$j]` with an `int|float` counter `$j` read the cell's tag and payload into
+the key registers inline (a float key keeps PHP's truncation and deprecation),
+and a key never counts as a by-reference escape of its slot
+(`ir_passes::by_ref_alias`). An operand temporary that pins such a key may be
+retired by `unset_local`, which only zeroes the slot.
 Integer casts of selected frame cells or reads of proven numeric locals inspect
 the runtime tag and load an integer payload directly. A float keeps the existing
 boxed conversion on a cold path, including PHP's out-of-range integer value.
@@ -238,7 +411,9 @@ store writes the tag and payload into that cell instead of boxing on the heap.
 Re-entering the loop rewrites the same cell, because every read of the slot copies its
 payload before the next store. An explicit `mixed_box` of a raw integer or float,
 such as a guarded counter's exit publication, is a cell producer when the local is
-its only owner. A guarded entry's tag test reads its seed in the same block as the
+its only owner. So is an `acquire` that boxes a raw scalar, which appears when range
+analysis narrows a checked producer it retained (`$j = $i - 1` into an `int|float`
+counter). A guarded entry's tag test reads its seed in the same block as the
 payload copy. Nested loops with field-seeded counters therefore allocate nothing
 per loop entry.
 Private slots in the executable main frame use the same lifetime proof; globals
@@ -719,11 +894,62 @@ loaded before invoking native code. Descriptors record the callable kind
 (closure, first-class callable, callback adapter, object invoke, plain
 function, builtin, extern, static method, instance method) plus
 signature/default/by-ref/variadic metadata and capture/receiver environment,
-without changing the one-word callable ABI. The optional invoker slot points at
+without changing the one-word callable ABI. The kind sits in the low 8 bits of
+the descriptor's first word, so runtime readers mask it with
+`CALLABLE_DESC_KIND_MASK`. The bits above it carry origin flags for an implicit
+callable that PHP still sees as another value: `CALLABLE_DESC_ORIGIN_STRING`
+(bit 8, `'strlen'`, `'Cls::m'`) and `CALLABLE_DESC_ORIGIN_ARRAY` (bit 9,
+`[$obj, 'm']`, `['Cls', 'm']`). `gettype()`, `get_class()` and `::class` branch
+on them (`emit_branch_on_descriptor_origin`). `CallableValueNew` and
+`CallableArrayNew` set the flag on their private runtime copy
+(`emit_mark_runtime_descriptor_origin`). A string or array converted to a
+callable at runtime selects a static descriptor variant that carries the flag
+(`static_descriptor_with_origin`), or gets a flagged runtime copy when no static
+variant exists. Code that rebuilds or overwrites a kind word must keep these
+flags, and an invokable object's copy of a shared `[$obj, '__invoke']` template
+stores the plain object-invoke kind. The optional invoker slot points at
 a generated uniform adapter (`src/codegen/runtime_callable_invoker.rs`) with
 the ABI `(descriptor, argument array) -> Mixed`. The invoker saves and restores
 the caller's callee-saved registers it scratches — `x19`-`x26` on AArch64 and
 `r12`, `rbx`, `r13`-`r15` on x86_64 — in a dedicated frame save area.
+
+Converting a boxed callable into a descriptor (`Closure::fromCallable()`, a
+declared `callable` that is invoked or stored, callback-taking builtins) has to
+consider every candidate in the program: function and builtin names, static
+methods, and every class's instance methods for callable arrays and invokable
+objects. Those sites call a shared selector
+(`src/codegen/lower_inst/callables/shared_selector.rs`) instead of expanding
+that inventory inline. One `_eir_callable_selector_N` is emitted per conversion
+policy (operation name, error surfaces, host arity, retain and fresh-Closure
+behaviour, effective and declared name sets) after the module's bodies, so the
+inventory is paid once per policy rather than once per site. A conversion inside
+a class keeps only its scope-only candidates (private and protected methods,
+private shadows) inline, tried before the shared public selector. A function
+that owns an eval context keeps the inline expansion, because the selector
+cannot reach that frame slot.
+
+Inside a selector the candidates are data, not code
+(`src/codegen/lower_inst/callables/selector_tables.rs`): function and builtin
+names, callable-array instance methods and invokable classes are `.data` rows
+that one loop per shape scans in first-match order, and a matched receiver row
+binds through one shared sequence. Adding a class or a function therefore grows
+a selector by a row, not by a compare-and-bind block.
+
+Two conversions need less than a full selector. A `Closure::fromCallable()` of
+a value declared `callable` resolves runtime names exactly like invoking that
+value (`Immediate::DeclaredCallableFactory`): user functions, static methods and
+literal builtin names, with the same named `Error` for a builtin chosen only at
+run time. A `Closure|null` value (`?Closure`) can only hold a descriptor, so its
+invocation calls the descriptor directly and links no selector at all, unless
+the program has eval support, whose closures are objects.
+
+Callable-array dispatch selects its target before normalizing arguments and
+invoking the descriptor. Instance targets converge on one owning invocation
+path, while static targets converge on one borrowed invocation path. This keeps
+the original candidate order, selector storage, eval fallback and cleanup policy
+without copying argument conversion and invocation for every candidate. The
+string-only callable-array form uses the same borrowed join. The argument
+container remains owned by its original EIR lifetime guards.
 
 The EIR module fixed point can specialize an already-direct numeric closure
 call when every actual argument, including captures, is exactly `int` or
@@ -806,7 +1032,8 @@ Function `static` locals are `.comm` symbols (`_static_<fn>_<name>`, 16 bytes)
 paired with a one-time init-marker symbol (`<symbol>_init`); the `--web` reset
 generator walks these records to release and re-arm persistent statics between
 requests. Static properties live behind per-class user-data symbols
-(`crate::names::static_property_symbol`), with late-bound `static::` receivers
+(`crate::names::static_property_symbol`), reserving 24 bytes for the value,
+initialization marker and optional reference-layout word. Late-bound `static::` receivers are
 resolved through native class-id branches. `global` variables load and store
 through `_eir_global_<mangled_fqn>` symbols emitted for the EIR `LoadGlobal` /
 `StoreGlobal` instructions.
@@ -903,9 +1130,19 @@ header's first word:
 | `$o->name = $v` | `lower_mixed_static_prop_set` | one compare per class in the build that declares `name` and can hold this value |
 | `$o->{$expr} = $v` | `lower_runtime_mixed_prop_set` | the same compare, then a name comparison per candidate |
 
-A match stores straight into that class's declared slot. A **stdClass** payload and a **non-object**
-payload both fall through to `__rt_mixed_property_set`, which writes a dynamic property for the
-first and drops the write for the second — PHP's *attempt to assign property on non-object*.
+A match stores straight into that class's declared slot. A class that keeps the name in its own
+per-instance hash gets a hash arm, and a `readonly` class or an enum gets an arm that raises PHP's
+`Cannot create dynamic property C::$p`, since neither may hold a dynamic property. A **stdClass**
+payload falls through to `__rt_mixed_property_set`, which writes a dynamic property.
+
+Receivers that are not property-bearing objects never reach the dispatch. EIR lowering
+(`property_write_receiver.rs`) tests the boxed receiver after the right-hand side runs and raises
+PHP's Error: `Attempt to assign property "p" on int` (or `on true`, `on array`, and so on, with
+`modify` for an intermediate hop) for a non-object, and `Cannot create dynamic property
+Closure::$p` for a Closure, which elephc keeps in callable storage rather than as an object with a
+property table. `__rt_mixed_property_set` owns one reference to the value cell it is handed and
+releases it when it stores nothing, which now happens only for a builtin whose compiler-owned
+layout reserves no property hash (`ArrayObject`, for example).
 
 Until issue #1094 only the runtime-name spelling dispatched. The static-name spelling went straight
 to `__rt_mixed_property_set`, whose class-id check only admits stdClass, so `$o->n = 9` through a
@@ -1007,6 +1244,23 @@ defaults, `ReflectionClass::getConstant()` / `getConstants()`,
 
 ## Backend Contract
 
+Under `--web`, request superglobals use native string-keyed hashes in every
+scope. Plain assignments from `mixed` values or unrestricted PHP `array`
+returns must coerce their boxed container into that hash layout before
+`StoreGlobal`. Otherwise a later `LoadGlobal` passes the boxed cell to a hash
+reader. Assignment coercion retains the replacement independently of previous
+array aliases. A boxed PHP array is first unboxed through an indexed view, then
+`ArrayToHash` inspects its runtime heap kind and either passes a hash through or
+rebuilds an indexed array. Ordinary CLI global storage remains boxed.
+
 - PHP-visible behavior belongs in `src/ir_lower/` and `src/codegen/`.
 - Shared runtime, ABI, platform, and metadata helpers belong in
   `src/codegen_support/`.
+
+Compiler-generated surplus-argument collectors can pass unchanged through a
+contravariant method adapter when both signatures have the same trailing
+`array<mixed>` collector, reference shape and optional-count protocol. The
+adapter boxes only the fixed prefix and keeps the original tail alive through
+the call. It does not append an empty collector or infer an unknown source
+variadic count. User-declared variadics and hidden actual-count slots retain
+their existing checks.

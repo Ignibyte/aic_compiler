@@ -29,7 +29,14 @@ pub(in crate::ir_lower) fn bind_declared_union_return(
     span: Span,
 ) -> LoweredValue {
     let declared = ctx.return_php_type.clone();
+    // Only a boxed value can hold a refused type at run time; a raw scalar or tagged value is
+    // already the checker's proof, and staging it would cost every inlined accessor a local.
+    let boxed = matches!(
+        ctx.builder.value_type(value.value),
+        crate::ir::IrType::Heap(crate::ir::IrHeapKind::Mixed | crate::ir::IrHeapKind::Union)
+    );
     if !ctx.return_type_is_declared
+        || !boxed
         || !union_boundary_needs_check(&declared, &ctx.builder.value_php_type(value.value))
     {
         return value;

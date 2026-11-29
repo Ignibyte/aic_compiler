@@ -47,10 +47,21 @@ fn check(cx: &mut BuiltinCheckCtx) -> Result<PhpType, CompileError> {
             "array_merge() second argument must be array",
         ));
     }
-    if !takes_indexed_fast_path(&ty1, &ty2) {
+    if returns_boxed_array(&ty1, &ty2) {
         return Ok(PhpType::php_array());
     }
     Ok(array_merge_return_type(ty1, ty2))
+}
+
+/// Returns whether `array_merge(first, second)` yields the boxed `array` contract rather than a
+/// typed array: a boxed operand, or an operand pair the indexed helper does not take, except two
+/// concrete associative arrays, whose typed merge upstream keeps (`array<string, int>`).
+pub(crate) fn returns_boxed_array(first: &PhpType, second: &PhpType) -> bool {
+    if first.is_php_array() || second.is_php_array() {
+        return true;
+    }
+    let both_assoc = matches!(first, PhpType::AssocArray { .. }) && matches!(second, PhpType::AssocArray { .. });
+    !takes_indexed_fast_path(first, second) && !both_assoc
 }
 
 /// Returns whether `array_merge(first, second)` takes the concrete indexed helper: both operands

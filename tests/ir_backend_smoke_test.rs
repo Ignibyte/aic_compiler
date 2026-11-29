@@ -2301,9 +2301,9 @@ try {
     );
 }
 
-/// Verifies invalid dynamic `instanceof` targets use the runtime fatal path.
+/// Verifies invalid dynamic `instanceof` targets raise an uncaught runtime `Error`.
 #[test]
-fn ir_backend_fatals_on_invalid_dynamic_instanceof_target() {
+fn ir_backend_raises_error_on_invalid_dynamic_instanceof_target() {
     let run = compile_ir_backend_and_run_with_managed_pcre2(
         "invalid_dynamic_instanceof_target",
         r#"<?php
@@ -2318,14 +2318,14 @@ echo ($user instanceof $target) ? "T" : "F";
         !run.status.success(),
         "IR backend invalid dynamic instanceof fixture unexpectedly succeeded"
     );
-    assert_eq!(
-        String::from_utf8(run.stdout).expect("fatal stdout should be utf8"),
-        ""
-    );
-    let stderr = String::from_utf8(run.stderr).expect("fatal stderr should be utf8");
+    let reported = String::from_utf8(run.stdout).expect("Error stdout should be utf8");
     assert!(
-        stderr.contains("Fatal error: Class name must be a valid object or a string"),
-        "unexpected fatal stderr: {stderr}"
+        reported.contains("Class name must be a valid object or a string"),
+        "unexpected uncaught Error output: {reported}"
+    );
+    assert_eq!(
+        String::from_utf8(run.stderr).expect("Error stderr should be utf8"),
+        ""
     );
 }
 
@@ -6875,7 +6875,9 @@ fn compile_ir_backend_and_run_with_fixture(
     fs::write(&php_path, source).expect("failed to write IR backend PHP fixture");
 
     let mut command = Command::new(elephc_cli_bin());
+    command.arg("build");
     command.env("XDG_CACHE_HOME", dir.join("cache-root"));
+    command.env("ELEPHC_RUNTIME_CACHE_DIR", crate::shared_runtime_cache_dir());
     if managed_pcre2 {
         managed_pcre2_support::configure_host_managed_pcre2(&mut command, &dir);
     }
@@ -6914,7 +6916,9 @@ fn compile_ir_backend_and_run_with_stdin(name: &str, source: &str, stdin: &str) 
     fs::write(&php_path, source).expect("failed to write IR backend PHP fixture");
 
     let compile = Command::new(elephc_cli_bin())
+        .arg("build")
         .env("XDG_CACHE_HOME", dir.join("cache-root"))
+        .env("ELEPHC_RUNTIME_CACHE_DIR", crate::shared_runtime_cache_dir())
         .current_dir(&dir)
         .arg(&php_path)
         .output()
@@ -6982,7 +6986,9 @@ fn compile_ir_backend_files_and_run(
     let entry_path = dir.join(entry);
 
     let compile = Command::new(elephc_cli_bin())
+        .arg("build")
         .env("XDG_CACHE_HOME", dir.join("cache-root"))
+        .env("ELEPHC_RUNTIME_CACHE_DIR", crate::shared_runtime_cache_dir())
         .current_dir(&dir)
         .arg(&entry_path)
         .output()

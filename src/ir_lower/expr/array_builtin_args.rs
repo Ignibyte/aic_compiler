@@ -156,11 +156,14 @@ pub(super) fn lower_builtin_call_args(
 ) -> Vec<crate::ir::ValueId> {
     let rewritten = builtin_string_callbacks_as_first_class(sig, args);
     let args = rewritten.as_deref().unwrap_or(args);
+    let normalized = declared_callable_callbacks_as_descriptors(ctx, sig, args);
+    let args = normalized.as_deref().unwrap_or(args);
     let operands = borrowed_string_args::try_lower(ctx, name, sig, args)
         .unwrap_or_else(|| lower_planned_builtin_call_args(ctx, name, sig, args));
     let canonical = php_symbol_key(name.trim_start_matches('\\'));
     let operands = box_array_map_mixed_hash_source(ctx, &canonical, args, operands);
     let operands = coerce_weak_scalar_string_args(ctx, &canonical, sig, args, operands);
+    let operands = preg_match_args::normalize_operands(ctx, &canonical, args, operands);
     let def = crate::builtins::registry::lookup(&canonical);
     let lowering = def.map(|def| def.spec.semantics.argument_lowering);
     let operands = match lowering {
@@ -286,6 +289,65 @@ fn box_array_map_mixed_hash_source(
     let boxed = coerce_value_for_temp(ctx, source, &PhpType::Mixed, span);
     operands[1] = root_evaluated_call_argument(ctx, boxed, span).value;
     operands
+}
+
+/// Wraps a declared-`callable` value at a builtin callback position in
+/// `__elephc_normalize_callable()`.
+///
+/// A declared callable is stored as the PHP value the caller passed (see
+/// `declared_callables`), while the builtin callback runtimes take a descriptor whose signature
+/// gives the callback result its static type. Normalizing at the call keeps that contract; the
+/// stored value itself is unchanged. Spreads are left alone, as in
+/// `builtin_string_callbacks_as_first_class`.
+fn declared_callable_callbacks_as_descriptors(
+    ctx: &LoweringContext<'_, '_>,
+    sig: Option<&FunctionSig>,
+    args: &[Expr],
+) -> Option<Vec<Expr>> {
+    let sig = sig?;
+    if args.iter().any(is_spread_arg) {
+        return None;
+    }
+    let is_callable_param = |index: usize| {
+        sig.params.get(index).is_some_and(|(name, ty)| {
+            name.trim_start_matches('$') == "callback" || ty.codegen_repr() == PhpType::Callable
+        })
+    };
+    let mut changed = false;
+    let rewritten = args
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            let (position, value) = match &arg.kind {
+                ExprKind::NamedArg { name, value } => (
+                    sig.params.iter().position(|(param, _)| param.trim_start_matches('$') == name),
+                    value.as_ref(),
+                ),
+                _ => (Some(index), arg),
+            };
+            if !position.is_some_and(is_callable_param)
+                || !super::declared_callables::expr_is_declared_callable(ctx, value)
+            {
+                return arg.clone();
+            }
+            changed = true;
+            let normalized = Expr::new(
+                ExprKind::FunctionCall {
+                    name: crate::names::Name::unqualified("__elephc_normalize_callable"),
+                    args: vec![value.clone()],
+                },
+                value.span,
+            );
+            match &arg.kind {
+                ExprKind::NamedArg { name, .. } => Expr::new(
+                    ExprKind::NamedArg { name: name.clone(), value: Box::new(normalized) },
+                    arg.span,
+                ),
+                _ => normalized,
+            }
+        })
+        .collect();
+    changed.then_some(rewritten)
 }
 
 /// Lowers a string literal naming a BUILTIN, at a `callable` parameter, as that builtin's
@@ -488,7 +550,7 @@ fn lower_planned_builtin_call_args(
     {
         if let Some(sig) = sig {
             if let Some(operands) = lower_positional_spread_args_with_signature(
-                ctx, sig, args, Some(name), false, None,
+                ctx, sig, args, Some(name), false, None, false,
             ) {
                 for (name, ty) in output_locals {
                     ctx.set_local_logical_type(&name, ty);
@@ -543,7 +605,9 @@ fn lower_planned_builtin_call_args(
             // Publish an owner at the output's source-order evaluation point, not
             // while preparing storage before earlier arguments have run.
             lower_args_with_signature_options_for_capture(
-                ctx, sig, args, true, false, Some((2, if canonical == "preg_match" {
+                ctx, sig, args, true, false, Some((2, if canonical == "preg_match"
+                    && !crate::builtins::preg_match_uses_extended_capture(args)
+                {
                     PhpType::Array(Box::new(PhpType::Str))
                 } else { PhpType::Array(Box::new(PhpType::Mixed)) })),
             )
@@ -630,9 +694,11 @@ fn prepare_write_only_output_locals(
     args: &[Expr],
 ) -> Vec<(String, PhpType)> {
     let mut outputs = Vec::new();
+    let extended = canonical == "preg_match"
+        && crate::builtins::preg_match_uses_extended_capture(args);
     if !crate::types::call_args::has_named_args(args) && !args.iter().any(is_spread_arg) {
         for (index, arg) in args.iter().enumerate() {
-            if let Some(output) = prepare_write_only_output_local(ctx, canonical, index, arg) {
+            if let Some(output) = prepare_write_only_output_local(ctx, canonical, index, arg, extended) {
                 outputs.push(output);
             }
         }
@@ -661,7 +727,7 @@ fn prepare_write_only_output_locals(
         let crate::types::call_args::PlannedRegularArg::Source { expr, .. } = arg else {
             continue;
         };
-        if let Some(output) = prepare_write_only_output_local(ctx, canonical, index, expr) {
+        if let Some(output) = prepare_write_only_output_local(ctx, canonical, index, expr, extended) {
             outputs.push(output);
         }
     }
@@ -669,16 +735,30 @@ fn prepare_write_only_output_locals(
 }
 
 /// Plans an output's frame representation without reinterpreting its pre-call value.
+///
+/// `extended_preg_match` is `uses_extended_capture()` for the call: a `preg_match()`
+/// passing `$flags` or `$offset` writes `array<mixed>` captures.
 fn prepare_write_only_output_local(
     ctx: &mut LoweringContext<'_, '_>,
     canonical: &str,
     parameter_index: usize,
     value: &Expr,
+    extended_preg_match: bool,
 ) -> Option<(String, PhpType)> {
-    let ty = match (canonical, parameter_index) {
-        ("preg_match", 2) => PhpType::Array(Box::new(PhpType::Str)),
-        ("preg_match_all", 2) => PhpType::Array(Box::new(PhpType::Mixed)),
-        _ => pcntl_output_type(canonical, parameter_index)?,
+    let boxed_output = crate::builtins::registry::lookup(canonical).is_some_and(|def| {
+        matches!(def.spec.semantics.argument_lowering,
+            crate::builtins::semantics::BuiltinArgumentLowering::WriteOnlyMixedOutputs(indices)
+                if indices.contains(&parameter_index))
+    });
+    let ty = if boxed_output {
+        PhpType::Mixed
+    } else {
+        match (canonical, parameter_index) {
+            ("preg_match", 2) if extended_preg_match => PhpType::Array(Box::new(PhpType::Mixed)),
+            ("preg_match", 2) => PhpType::Array(Box::new(PhpType::Str)),
+            ("preg_match_all", 2) => PhpType::Array(Box::new(PhpType::Mixed)),
+            _ => pcntl_output_type(canonical, parameter_index)?,
+        }
     };
     let ExprKind::Variable(name) = &value.kind else {
         return None;
@@ -695,7 +775,7 @@ fn prepare_write_only_output_local(
         // output argument. Earlier arguments must still see its original type.
         // Frame representation is whole-function metadata, not an evaluation:
         // expose it now so earlier narrowed loads receive their detached owner.
-        if ctx.local_type(name).codegen_repr() != ty.codegen_repr() {
+        if !ctx.is_ref_bound_local(name) && ctx.local_type(name).codegen_repr() != ty.codegen_repr() {
             if let Some(slot) = ctx.local_slots.get(name).copied() {
                 ctx.builder.widen_local_storage_type(slot, PhpType::Mixed);
             }
@@ -779,7 +859,11 @@ fn prepare_openssl_encrypt_tag_local(ctx: &mut LoweringContext<'_, '_>, args: &[
     else {
         return;
     };
-    ctx.set_local_type(name, PhpType::Str);
+    // A native reference can already expose a canonical value whose runtime tag differs
+    // from its entry declaration. Output preparation must preserve that boxed view.
+    if !ctx.is_ref_bound_local(name) || ctx.local_type(name).codegen_repr() != PhpType::Mixed {
+        ctx.set_local_type(name, PhpType::Str);
+    }
 }
 
 /// Lowers plain positional builtin operands without materializing omitted defaults or packing tails.
@@ -846,6 +930,7 @@ fn lower_builtin_args_preserving_values(
             elephc_builtin_contract::RuntimeBuiltinId::MbEreg
                 | elephc_builtin_contract::RuntimeBuiltinId::MbEregi
                 | elephc_builtin_contract::RuntimeBuiltinId::MbParseStr
+                | elephc_builtin_contract::RuntimeBuiltinId::ParseStr
                 | elephc_builtin_contract::RuntimeBuiltinId::MbConvertVariables))
         .and_then(|id| elephc_builtin_contract::lookup_id(id.builtin_id()))
         .and_then(|contract| contract.params.iter().position(|param| param.by_ref));
@@ -1085,6 +1170,17 @@ pub(super) fn lower_count_args(
         .filter(|(index, arg)| !count_arg_is_static_default_mode(*index, arg))
         .map(|(_, arg)| arg.clone())
         .collect();
+    // A promotable `array<int>` local is counted in its own storage, packed or promoted: both
+    // headers keep the element count in their first word, so the `array<mixed>` copy a
+    // whole-value read would build (every iteration of a `$i < count($a)` loop) is never needed.
+    if let [Expr { kind: ExprKind::Variable(name), span, .. }] = pruned.as_slice() {
+        if ctx.is_promotable_array_local(name)
+            && matches!(ctx.local_type(name).codegen_repr(),
+                PhpType::Array(element) if element.codegen_repr() == PhpType::Int)
+        {
+            return vec![ctx.load_local(name, Some(*span)).value];
+        }
+    }
     let mut operands = lower_args_with_signature(ctx, sig, &pruned);
     // Named and spread plans re-materialize the optional `mode` default even
     // after the AST prune; a trailing constant-zero mode stays a no-op for

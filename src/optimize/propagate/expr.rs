@@ -76,6 +76,10 @@ pub(crate) fn propagate_expr(expr: Expr, env: &ConstantEnv) -> Expr {
     };
     let span = expr.span;
     let kind = match expr.kind {
+        kind @ ExprKind::Runtime(_) => kind,
+        // A reference element names the STORAGE it aliases; substituting the variable's
+        // current constant would turn `[&$value]` into `[&1]` and break the alias.
+        ExprKind::Reference(inner) => ExprKind::Reference(inner),
         // `IncludeValue` is a transient parser node fully expanded by the resolver;
         // it can never reach this pass.
         ExprKind::IncludeValue { .. } => unreachable!(
@@ -219,6 +223,7 @@ pub(crate) fn propagate_expr(expr: Expr, env: &ConstantEnv) -> Expr {
         },
         ExprKind::Closure {
             params,
+            param_attributes,
             variadic,
             variadic_by_ref,
             variadic_type,
@@ -235,18 +240,23 @@ pub(crate) fn propagate_expr(expr: Expr, env: &ConstantEnv) -> Expr {
             for name in &capture_refs {
                 super::stmt::mark_reference_volatile(name);
             }
+            let mut reference_parameters = super::stmt::reference_parameter_names(&params, variadic.as_deref(), variadic_by_ref);
+            reference_parameters.extend(capture_refs.iter().cloned());
+            let values = super::stmt::closure_value_binding_names(&params, &captures, &capture_refs,
+                variadic.as_deref(), variadic_by_ref);
             ExprKind::Closure {
                 params: propagate_params(params),
+                param_attributes,
                 variadic,
                 variadic_by_ref,
                 variadic_type,
                 return_type,
-                body: super::stmt::with_function_scope_mode(by_ref_return, || {
+                body: super::stmt::with_reference_value_scope(values, || super::stmt::with_reference_parameter_scope(by_ref_return, reference_parameters, || {
                     crate::optimize::generator_bodies::rewrite_preserving_yield(body, |body| {
                         propagate_block(body, captured_constant_env(&captures, &capture_refs, env))
                             .0
                     })
-                }),
+                })),
                 is_arrow,
                 is_static,
                 captures,

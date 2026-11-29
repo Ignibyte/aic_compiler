@@ -5,7 +5,7 @@
 //! - `crate::ir_lower::expr`.
 //!
 //! Key details:
-//! - Preserves source-order evaluation, EIR typing, effects, and ownership contracts.
+//! - Heap merge slots retain their incoming owner; scalar slots borrow conversion inputs.
 
 use super::*;
 
@@ -56,9 +56,13 @@ pub(in crate::ir_lower) fn store_value_into_temp(
 ) {
     let value = coerce_value_for_temp(ctx, value, &temp_type, span);
     let source = value;
-    let stored = crate::ir_lower::ownership::acquire_if_refcounted(ctx, value, Some(span));
+    // A tagged scalar store can read a boxed branch value without keeping its box.
+    // Retaining that input would leave an owner that the inline destination cannot retire.
+    let stored = if Ownership::php_type_needs_lifetime_tracking(&temp_type) {
+        crate::ir_lower::ownership::acquire_if_refcounted(ctx, value, Some(span))
+    } else { value };
     ctx.store_local(temp_name, stored, temp_type, Some(span));
-    if stored.value != source.value && ctx.value_needs_release_after_retaining_store(source) {
+    if ctx.value_needs_release_after_retaining_store(source) {
         crate::ir_lower::ownership::release_if_owned(ctx, source, Some(span));
     }
 }
@@ -71,6 +75,7 @@ pub(in crate::ir_lower) fn take_owned_temp(
 ) -> LoweredValue {
     let value = ctx.load_local(temp_name, Some(span));
     ctx.clear_owned_hidden_temp(temp_name, Some(span));
+    ctx.mark_taken_owned_temp(value.value);
     value
 }
 
@@ -410,6 +415,10 @@ pub(super) fn materialized_expr_type_for_merge(ctx: &LoweringContext<'_, '_>, ex
             }
         }
         ExprKind::ErrorSuppress(inner) => materialized_expr_type_for_merge(ctx, inner),
+        // `clone $block` has the same value type as `$block`. The syntactic fallback
+        // answers `int`, which stamps a literal `array<int>` and then calls a method on
+        // the nullable read of that slot.
+        ExprKind::Clone(inner) => materialized_expr_type_for_merge(ctx, inner),
         ExprKind::BinaryOp { left, op, right } if mixed_numeric_op(op).is_some() => {
             let left_ty = materialized_expr_type_for_merge(ctx, left).codegen_repr();
             let right_ty = materialized_expr_type_for_merge(ctx, right).codegen_repr();
@@ -556,7 +565,14 @@ pub(super) fn assignment_result_expr<'e>(
 /// codegen representation (`TaggedScalar`) would hide the int behind the nullable carrier.
 fn null_coalesce_value_type_for_merge(ctx: &LoweringContext<'_, '_>, value: &Expr) -> PhpType {
     match &value.kind {
-        ExprKind::Variable(name) => normalize_value_php_type(ctx.local_type(name)),
+        // A boxed local read as a container element produces its checked scalar (see
+        // `local_values::lower_local_value`), so the merge is planned from that scalar too.
+        ExprKind::Variable(name) => ctx
+            .local_load_php_type(name)
+            .and_then(|physical| {
+                element_values::projected_local_element_type(ctx, name, value.span, &physical)
+            })
+            .unwrap_or_else(|| normalize_value_php_type(ctx.local_type(name))),
         _ => null_only_call_merge_type(ctx, value)
             .unwrap_or_else(|| materialized_expr_type_for_merge(ctx, value)),
     }
@@ -772,6 +788,34 @@ pub(in crate::ir_lower) fn coerce_container_to_mixed_payload(
             if source_value.codegen_repr() != PhpType::Mixed =>
         {
             Op::HashToMixed
+        }
+        (
+            PhpType::Mixed | PhpType::Union(_),
+            PhpType::AssocArray { value: target_value, .. },
+        ) if value.ir_type == IrType::Heap(IrHeapKind::Mixed) => {
+            // A boxed PHP array can contain either indexed-array or hash storage. Request
+            // superglobals have a fixed hash ABI, so unbox through a layout-neutral indexed
+            // view and let ArrayToHash inspect the runtime heap kind before the store. Calling
+            // the hash unbox helper directly would interpret an empty indexed array as a hash.
+            let list_view_ty = PhpType::Array(Box::new(target_value.codegen_repr()));
+            let effects = Op::mixed_unbox_effects(&list_view_ty);
+            let list_view = ctx.emit_owned_value(
+                Op::MixedUnbox,
+                vec![value.value],
+                None,
+                list_view_ty,
+                effects,
+                Some(span),
+            );
+            release_coerced_source_if_owned(ctx, value, Some(span));
+            return ctx.emit_value(
+                Op::ArrayToHash,
+                vec![list_view.value],
+                None,
+                target_ty.clone(),
+                Op::ArrayToHash.default_effects(),
+                Some(span),
+            );
         }
         (PhpType::Mixed | PhpType::Union(_), _)
             if value.ir_type == IrType::Heap(IrHeapKind::Mixed) =>

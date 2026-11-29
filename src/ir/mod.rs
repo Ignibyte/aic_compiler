@@ -17,6 +17,7 @@ mod function;
 pub(crate) mod function_variants;
 mod instr;
 mod module;
+pub(crate) mod native_mbstring;
 mod pcntl_runtime;
 pub(crate) mod parameter_roots;
 mod print;
@@ -43,7 +44,7 @@ pub use function::{
 };
 pub use instr::{
     BuiltinId, CheckedNumericChainImmediate, CmpPredicate, CoreBuiltinOp, GcControlOp, Immediate,
-    InstId, Instruction, IterStartMetadata, MixedNumericOp, Op, PassOrigin, PhpTypePredicate,
+    InstId, Instruction, IterStartMetadata, MinMaxRule, MixedNumericOp, Op, PassOrigin, PhpTypePredicate,
     PropertyFetchMode, RuntimeId, ScalarArgumentCheck, ScalarGuardTarget,
 };
 pub use module::{

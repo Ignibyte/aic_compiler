@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import subprocess
 import sys
@@ -99,6 +100,11 @@ def run_gen_builtins(repo: Path) -> list[dict]:
 
 def _gen_builtins_command(repo: Path) -> list[str]:
     """Return the exporter command line (prebuilt binary if fresh, else ``cargo run``)."""
+    if os.environ.get("ELEPHC_DOCS_PREBUILT") == "1":
+        exe = repo / "target/debug/examples/gen_builtins"
+        if not exe.is_file() or not os.access(exe, os.X_OK):
+            raise RuntimeError("Restore the curl docs exporter artifact before generating documentation")
+        return [str(exe), "--include-internal"]
     cmd: list[str]
     source_inputs = [repo / "Cargo.toml", repo / "Cargo.lock", repo / "tools" / "gen_builtins.rs"]
     source_inputs.extend((repo / "crates").rglob("Cargo.toml"))
@@ -545,6 +551,7 @@ def validate_presentation_overrides(repo: Path, entries: list[dict]) -> None:
 # ``src/builtins/parity_tests.rs``'s ``injected_prelude_programs``, and its
 # ``prelude_contracts_match_their_injected_signatures`` proves each contract is declared
 # by exactly one of them.
+
 PRELUDE_SOURCES: dict[str, tuple[str | tuple[str, ...], str, str]] = {
     "io": ("fileinfo_prelude/build.rs", "fileinfo", "crates/elephc-builtin-contract/src/catalog_surfaces.rs"),
     "tokenizer": ("tokenizer_prelude.rs", "tokenizer", "crates/elephc-builtin-contract/src/catalog_data.rs"),
@@ -591,6 +598,8 @@ PRELUDE_SOURCES: dict[str, tuple[str | tuple[str, ...], str, str]] = {
         "version",
         "crates/elephc-builtin-contract/src/catalog_data.rs",
     ),
+    # `preg_grep` (`PhpModule::Pcre`), keyed by module ahead of its `system` area.
+    "pcre": ("pcre_prelude.rs", "PCRE", "crates/elephc-builtin-contract/src/catalog_data.rs"),
     "random": (
         "random_prelude.rs",
         "random",
@@ -604,9 +613,53 @@ PRELUDE_SOURCES: dict[str, tuple[str | tuple[str, ...], str, str]] = {
     # The xml surface keeps its own catalog module; the built prelude splits the parser
     # (`xml_*`) and writer (`xmlwriter_*`) declarations across two generated files.
     "xml": (
-        ("xml_prelude/build/parser.rs", "xml_prelude/build/writer.rs"),
+        ("xml_prelude/build/parser.rs", "xml_prelude/build/writer.rs", "simplexml_prelude/generated.rs"),
         "xml",
         "crates/elephc-builtin-contract/src/catalog_xml.rs",
+    ),
+    # The tidy surface is built AST; the extractor's builder pattern finds
+    # `function("tidy_*")` in the generated functions module.
+    "tidy": (
+        "tidy_prelude/build/functions.rs",
+        "tidy",
+        "crates/elephc-builtin-contract/src/catalog_tidy.rs",
+    ),
+    # The filter surface is built AST across the public/input/surface declaration modules.
+    "filter": (
+        (
+            "filter_prelude/public.rs",
+            "filter_prelude/input.rs",
+            "filter_prelude/surface.rs",
+        ),
+        "filter",
+        "crates/elephc-builtin-contract/src/catalog_filter.rs",
+    ),
+    # The deprecated procedural zip API is built AST over the ZipArchive prelude.
+    "zip": (
+        "zip_prelude/build.rs",
+        "zip",
+        "crates/elephc-builtin-contract/src/catalog_zip.rs",
+    ),
+}
+
+# PHP-visible functions whose injected prelude is not keyed by the contract ``Module`` or
+# ``Area``. Both locale functions are `Area::String` (like the hash prelude) but live in
+# their own synthetic-AST prelude, so a per-name override keeps the page link truthful.
+PRELUDE_SOURCE_BY_NAME: dict[str, tuple[str | tuple[str, ...], str, str]] = {
+    "parse_str": (
+        "parse_str_prelude.rs",
+        "parse_str",
+        "crates/elephc-builtin-contract/src/catalog_data.rs",
+    ),
+    "setlocale": (
+        "locale_prelude.rs",
+        "locale",
+        "crates/elephc-builtin-contract/src/catalog_locale.rs",
+    ),
+    "nl_langinfo": (
+        "locale_prelude.rs",
+        "locale",
+        "crates/elephc-builtin-contract/src/catalog_locale.rs",
     ),
 }
 
@@ -667,7 +720,10 @@ def resolve_non_registry_lowering(
     kind = aot_support.get("kind")
     if kind == "prelude":
         try:
-            source, label, sig_file = PRELUDE_SOURCES[module if module in PRELUDE_SOURCES else area]
+            source_entry = PRELUDE_SOURCE_BY_NAME.get(canonical)
+            if source_entry is None:
+                source_entry = PRELUDE_SOURCES[module if module in PRELUDE_SOURCES else area]
+            source, label, sig_file = source_entry
         except KeyError:
             raise ValueError(
                 f"prelude-provided builtin {canonical!r} is in contract area {area!r}, which "

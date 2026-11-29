@@ -40,6 +40,9 @@ mod magician_link;
 mod bundle;
 mod c_fixture;
 mod compiler;
+mod diagnostics;
+mod assembly;
+mod phase;
 mod curl_native;
 mod gmp_native;
 mod native_cache;
@@ -49,12 +52,17 @@ mod oniguruma;
 mod openssl_native;
 mod projects;
 pub(crate) mod xml_native;
+pub(crate) mod tidy_native;
+pub(crate) mod zip_native;
 
 pub(crate) use platform::*;
 pub(crate) use runner::*;
 pub(crate) use bundle::*;
 pub(crate) use c_fixture::*;
 pub(crate) use compiler::*;
+pub(crate) use diagnostics::preserve_stdout_mismatches;
+pub(crate) use assembly::*;
+pub(crate) use phase::*;
 pub(crate) use curl_native::*;
 pub(crate) use native_projects::*;
 pub(crate) use oniguruma::*;
@@ -69,4 +77,8 @@ pub(crate) use gmp_native::{gmp_native_package, skip_without_gmp_native, GmpNati
 pub(crate) use xml_native::{
     skip_without_xml_native, xml_native_archives, xml_native_package, XmlNativePackage,
     XML_APPLE_LIBRARIES, XML_NATIVE_ARCHIVES, XML_NATIVE_PACKAGE,
+};
+pub(crate) use tidy_native::skip_without_tidy_native;
+pub(crate) use zip_native::{
+    skip_without_zip_native, zip_native_packages, ZipNativePackage,
 };

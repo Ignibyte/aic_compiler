@@ -137,6 +137,12 @@ pub(super) fn method_callee(
     late_bound: bool,
 ) -> Option<ArgumentCallee> {
     let receiver = receiver.trim_start_matches('\\');
+    // The `ext/uri` classes are internal in PHP: a coercive caller's `null` is coerced with a
+    // deprecation there, not refused, so their methods keep upstream's binding (its
+    // `scalar_param_guards` exempts them the same way).
+    if crate::uri_prelude::is_internal_uri_class(receiver) && !crate::source::current_strict_types() {
+        return None;
+    }
     let key = php_symbol_key(method);
     let implementation = |info: &crate::types::ClassInfo, name: &str| {
         let (methods, impls) = if is_static {

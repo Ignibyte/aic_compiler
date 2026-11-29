@@ -33,6 +33,8 @@ pub(crate) mod fibers;
 mod ffi;
 /// PHP parameter-binding rules: coercive scalar binding and callable-name strings.
 pub(crate) mod param_binding;
+/// Runtime instance checks admitted at class-like boundaries for `mixed` sources.
+pub(crate) mod object_boundary;
 /// PHP type spelling shared by parameter and property diagnostics.
 pub(crate) mod diagnostic_names;
 /// Target-aware `ext/pcntl` integer constants shared by checker and codegen.
@@ -50,6 +52,7 @@ pub(crate) use return_boundary::declared_int_return_requires_validation;
 mod result;
 /// Shared builtin Reflection ancestry for public metadata property write handlers.
 pub(crate) mod reflection_properties;
+pub(crate) mod method_order;
 /// Class, interface, enum, and FFI schema definitions.
 mod schema;
 /// Function signature representation and builtin signature helpers.
@@ -74,12 +77,16 @@ pub(crate) use array_literals::{fold_spreadless_mixed_array_literal, php_float_a
 pub(crate) use array_keys::{
     array_key_contiguity_is_unproven, array_key_type_from_value_type,
     empty_array_key_requires_hash_storage, is_php_integer_array_key,
-    nonempty_array_key_forces_hash_storage,
-    merge_array_key_types, normalized_array_key_type, parse_php_string_offset_literal,
-    static_array_key_forces_hash_storage,
+    merge_array_key_types, nonempty_array_key_forces_hash_storage,
+    nonempty_array_key_stays_in_range, normalized_array_key_type,
+    parse_php_string_offset_literal, static_array_key_forces_hash_storage,
 };
 pub(crate) use array_cast::{array_cast_result_type, php_cast_result_type, ArrayCast};
-pub(crate) use array_storage::{array_storage_conversion, join_array_storage_conversion};
+pub(crate) use array_storage::{
+    array_storage_conversion, binds_packed_argument_to_hash, binds_packed_reference_argument,
+    is_written_reference_array_param, join_array_storage_conversion,
+    packed_argument_hash_storage, packed_reference_argument_storage,
+};
 pub use ffi::{
     align_up, ctype_field_layout, ctype_to_abi_type, ctype_to_php_type, packed_type_layout,
     packed_type_size, width_spelling_hint, width_type_from_type_expr,
@@ -99,7 +106,9 @@ pub(crate) use return_alias::{
     ReturnArgAlias,
 };
 pub(crate) use override_storage::{diverging_overrides, diverging_static_overrides, DivergingOverride};
-pub(crate) use result::{LocalValueReadTypes, LoopStorageTypes};
+pub(crate) use result::{
+    ElementValueViews, LocalValueReadTypes, LoopStorageTypes, PromotableArrays,
+};
 pub use checker::CheckOptions;
 pub(crate) use checker::normalize_union_members;
 // `check_with_target` is superseded by `check_with_target_and_options` on the
@@ -115,9 +124,10 @@ pub use schema::{
 };
 pub use schema::{
     AttrArgEntry, AttrArgValue, AttrKey, ClassInfo, EnumCaseInfo, EnumCaseValue, EnumInfo,
-    ExternClassInfo, ExternFieldInfo, ExternFunctionSig, InterfaceInfo, PackedClassInfo,
-    PackedFieldInfo, PropertyHookContract,
+    ExternClassInfo, ExternFieldInfo, ExternFunctionSig, InterfaceInfo, NarrowedVtableSlot,
+    PackedClassInfo, PackedFieldInfo, PropertyHookContract,
 };
+pub use schema::{ClassBindingFacts, TraitCollisionDefault};
 pub(crate) use schema::{collect_attribute_args, collect_attribute_names};
 pub(crate) use defined::{
     class_like_constant_is_defined, class_like_constant_scope_error,
@@ -147,6 +157,12 @@ pub fn check_with_options(
 ) -> Result<CheckResult, crate::errors::CompileError> {
     result::check_with_options(program, options)
 }
+
+/// The checker/EIR scope key of the top-level program body.
+///
+/// `#` is never part of a PHP identifier, so no user function (not even one named `main`) can
+/// share this key, its loop storage facts, or its promotable-array walk state.
+pub(crate) const TOP_LEVEL_SCOPE: &str = "#main";
 
 /// Returns the stable checker/EIR scope key for a closure nested at `span`.
 pub(crate) fn nested_loop_storage_scope(parent: &str, span: crate::span::Span) -> String {

@@ -3,7 +3,7 @@
 //! builtin contract catalog.
 //!
 //! Called from:
-//! - `cargo test --test builtin_parity_tests` through Rust's test harness.
+//! - `cargo test --test integration builtin_parity_tests::` through Rust's test harness.
 //!
 //! Key details:
 //! - Backend coverage and signature profiles come from `elephc-builtin-contract`.
@@ -68,10 +68,13 @@ fn non_registry_surfaces_have_complete_backend_contracts() {
         );
     }
     // Five language constructs, one dedicated-syntax surface, three compiler transforms,
-    // the prelude-provided functions outside `ext/curl` (including XML, the tokenizer
-    // surface, the random surface, the fork's `--web` upload pair, and the seven OpenSSL key
-    // functions), and the 54 date/calendar functions the name resolver rewrites.
-    assert_eq!(exceptional.len(), 433);
+    // the prelude-provided functions outside `ext/curl` (including XML, SimpleXML,
+    // fileinfo, tidy, the tokenizer surface, the random surface, the full mysqli
+    // procedural surface, `preg_grep`, the filter surface, and the ten deprecated
+    // procedural zip functions), and the 54 date/calendar functions the name resolver
+    // rewrites.
+    // Fork: +2 the `--web` upload pair, +7 the openssl key prelude.
+    assert_eq!(exceptional.len(), 504);
 
     let mut language_constructs = 0;
     let mut dedicated_syntax = 0;
@@ -113,12 +116,13 @@ fn non_registry_surfaces_have_complete_backend_contracts() {
         BTreeSet::from(["func_get_arg", "func_get_args", "func_num_args"])
     );
     assert_eq!(rewrites, 54);
-    assert_eq!(preludes.len(), 370);
+    assert_eq!(preludes.len(), 441);
     for name in [
         "hash_copy",
         "hash_final",
         "hash_init",
         "hash_update",
+        "preg_grep",
         "zend_version",
     ] {
         assert!(preludes.contains(name), "{name} must keep its prelude route");
@@ -362,11 +366,14 @@ fn target_public_name_sets_filter_platform_specific_pcntl_builtins() {
         assert!(!ios_names.contains("pcntl_fork"));
         assert!(!ios_names.contains("pcntl_exec"));
         assert!(!ios_names.contains("pcntl_wait"));
+        assert!(!ios_names.contains("pcntl_waitpid"));
         assert!(!ios_names.contains("pcntl_alarm"));
         assert!(!ios_names.contains("pcntl_signal"));
         assert!(!ios_names.contains("pcntl_daemon"));
         assert!(!ios_names.contains("posix_setpgid"));
         assert!(!ios_names.contains("posix_setsid"));
+        assert!(!ios_names.contains("posix_kill"));
+        assert!(!ios_names.contains("posix_isatty"));
         assert!(!ios_names.contains("pcntl_getcpu"));
         assert!(!ios_names.contains("pcntl_getqos_class"));
     }

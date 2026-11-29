@@ -410,6 +410,15 @@ impl Checker {
                 &format!("{} expects {}, got null", context, expected),
             ));
         }
+        // Parameter compatibility accepts `Object|null` because PHP only throws when the
+        // value is actually null at run time. A return type is a static contract, though:
+        // a nullable union returned as `W` is exactly the property-hook narrowing bug.
+        if Self::union_contains_void(actual) && !Self::declared_type_accepts_null(expected) {
+            return Err(CompileError::new(
+                span,
+                &format!("{} expects {}, got {}", context, expected, actual),
+            ));
+        }
 
         // php checks a `mixed` value against a declared `array`, `?array` or class return type at
         // run time; the return-boundary guard does the same and throws the return `TypeError`.
@@ -419,6 +428,11 @@ impl Checker {
 
         Self::require_matching_array_element_storage(expected, actual, span, context)?;
 
+        // PHP returns a `mixed` (or `object|null`) value from a class-typed function and checks
+        // its class at run time; EIR return coercion emits that check and its `TypeError`.
+        if crate::types::object_boundary::runtime_object_boundary(expected, actual).is_some() {
+            return Ok(());
+        }
         self.require_compatible_arg_type(expected, actual, span, context)
     }
 

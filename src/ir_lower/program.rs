@@ -88,6 +88,7 @@ pub(crate) fn lower(
     web: bool,
 ) -> Result<Module, LoweringError> {
     crate::compiler_stack::with_compiler_stack(|| {
+        let _param_lines = super::expr::install_param_decl_lines(program, &check_result.classes);
         lower_on_compiler_stack(program, check_result, target, source_path, web)
     })
 }
@@ -103,8 +104,23 @@ fn lower_on_compiler_stack(
     super::diagnostics::begin_collection();
     let _closure_param_hints =
         crate::ir_lower::closure_param_hints::install(&check_result.closure_param_hints);
+    let _closure_defaults = crate::ir_lower::initializer_reads::install(check_result);
+    // A program that runs dynamic `eval()` code can define constants after schema creation.
+    // Declared initializers must ask the eval runtime for those names instead of reading native
+    // global storage, which never receives them.
+    let _program_eval = crate::ir_lower::program_eval::install(
+        check_result.program_contains_eval || crate::ir_lower::body_contains_eval_call(program),
+        &check_result.native_defined_constants,
+    );
     let mut module = Module::new(target);
-    module.source_path = source_path.map(canonical_source_path);
+    module.source_path = source_path.map(crate::source::canonical_source_path);
+    // Codegen may run on another thread than parsing, so freeze the span-to-file table here.
+    // Paths are canonicalized exactly like `_script_source_file` and `__FILE__`: the CLI may
+    // name the entry file through a symlink, and a diagnostic must not report that spelling.
+    module.source_paths = crate::span::Span::registered_source_paths()
+        .into_iter()
+        .map(|(id, path)| (id, crate::source::canonical_source_path(Path::new(&path))))
+        .collect();
     module.web = web;
     let constants = crate::codegen::collect_constants(program, target);
     let builtin_constants = crate::codegen::collect_constants(&Vec::new(), target);
@@ -124,6 +140,11 @@ fn lower_on_compiler_stack(
         &constants,
         &fiber_return_sigs,
     );
+    // A completed source function's refusal is definitive. Avoid lowering the prelude's
+    // class catalog when an unsupported native reference already rejects the program.
+    if let Some(error) = super::diagnostics::take_first() {
+        return Err(LoweringError::Unsupported(error));
+    }
     lower_class_like_methods(
         program,
         &mut module,
@@ -139,6 +160,12 @@ fn lower_on_compiler_stack(
         &constants,
         &fiber_return_sigs,
     );
+    // Source bodies have finished their speculative lowering and rollback. A definitive
+    // refusal cannot be repaired by the synthetic eval/reflection helpers below, so report
+    // it before materializing the opaque-eval builtin catalog for a rejected program.
+    if let Some(error) = super::diagnostics::take_first() {
+        return Err(LoweringError::Unsupported(error));
+    }
     function::lower_eval_native_default_helpers(
         &mut module,
         check_result,
@@ -148,6 +175,7 @@ fn lower_on_compiler_stack(
     lower_literal_eval_aot_functions(&mut module, check_result, &constants, &fiber_return_sigs);
     lower_dynamic_constructor_thunks(&mut module, check_result, &constants, &fiber_return_sigs);
     function::lower_optional_interface_adapters(&mut module);
+    function::lower_narrowed_vtable_adapters(&mut module);
     function::lower_object_comparison_dispatch(&mut module);
     include_lowered_runtime_features(&mut module);
     super::reflection::lower_referenced_builtin_methods(
@@ -172,6 +200,8 @@ fn lower_on_compiler_stack(
         &constants,
         &fiber_return_sigs,
     )?;
+    super::boxed_operators::lower_requested(&mut module);
+    include_lowered_runtime_features(&mut module);
     super::boxed_array_appends::normalize_module(&mut module);
     super::closure_scopes::specialize_module(&mut module);
     super::effect_refinement::refine_module(&mut module);
@@ -181,6 +211,7 @@ fn lower_on_compiler_stack(
     if let Some(error) = super::diagnostics::take_first() {
         return Err(LoweringError::Unsupported(error));
     }
-    validate_module(&module)?;
+    module.erase_declared_callable_types();
+    validate_module(&module).map_err(|error| super::validation_context::describe(&module, error))?;
     Ok(module)
 }

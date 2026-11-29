@@ -418,6 +418,7 @@ fn op_is_frame_independent(op: Op) -> bool {
             | Op::StrLen
             | Op::StrPersist
             | Op::ReturnBoundaryMixedToInt
+            | Op::ScalarParamGuard
             | Op::ScalarArgumentGuard
             | Op::PropertyBoundaryCheckedToInt
             // A message fixed at lowering, such as a receiver null check an earlier round
