@@ -87,6 +87,18 @@ pub(super) fn construct() -> Vec<Stmt> {
             vec![],
             Some(restore_timezone("datetime", e_var("timezone"), true)),
         ),
+        // A zone the string gives (an offset or `Z`, #350) is the object's zone, over the default
+        // and over a `$timezone` argument, as in PHP.
+        s_assign("__zone", e_static_call("DateTime", "__elephc_string_zone", vec![e_var("datetime")])),
+        s_if(
+            e_binop(e_var("__zone"), BinOp::StrictNotEq, e_str("")),
+            vec![
+                s_prop_assign(e_this(), "timezone_name", e_var("__zone")),
+                s_prop_assign(e_this(), "__elephc_fixed_zone", e_bool(true)),
+            ],
+            vec![],
+            None,
+        ),
     ]
 }
 
@@ -442,7 +454,19 @@ pub(super) fn abbr_offset() -> Vec<Stmt> {
         (e_str("YWT"), e_int(-28800)),
         (e_str("Z"), e_int(0)),
     ];
-    let mut body = vec![s_assign("key", e_call("strtoupper", vec![e_var("abbr")]))];
+    // An offset name (`+05:30`, #350) is a fixed zone of that offset, as `DateTimeZone` normalizes
+    // every offset spelling to it.
+    let mut body = vec![
+        s_if(
+            e_binop(e_binop(e_binop(e_call("strlen", vec![e_var("abbr")]), BinOp::StrictEq, e_int(6)), BinOp::And, e_binop(e_binop(e_call("substr", vec![e_var("abbr"), e_int(0), e_int(1)]), BinOp::StrictEq, e_str("+")), BinOp::Or, e_binop(e_call("substr", vec![e_var("abbr"), e_int(0), e_int(1)]), BinOp::StrictEq, e_str("-")))), BinOp::And, e_binop(e_call("substr", vec![e_var("abbr"), e_int(3), e_int(1)]), BinOp::StrictEq, e_str(":"))),
+            vec![
+                s_return(e_binop(e_binop(e_binop(e_call("intval", vec![e_call("substr", vec![e_var("abbr"), e_int(1), e_int(2)])]), BinOp::Mul, e_int(3600)), BinOp::Add, e_binop(e_call("intval", vec![e_call("substr", vec![e_var("abbr"), e_int(4), e_int(2)])]), BinOp::Mul, e_int(60))), BinOp::Mul, e_ternary(e_binop(e_call("substr", vec![e_var("abbr"), e_int(0), e_int(1)]), BinOp::StrictEq, e_str("+")), e_int(1), e_neg(e_int(1))))),
+            ],
+            vec![],
+            None,
+        ),
+        s_assign("key", e_call("strtoupper", vec![e_var("abbr")])),
+    ];
     for (name, offset) in entries {
         body.push(s_if(
             e_binop(e_var("key"), BinOp::StrictEq, name),
@@ -4865,5 +4889,120 @@ pub(super) fn tz_list_abbreviations() -> Vec<Stmt> {
             s_array_assign("result", e_var("abbr"), e_var("arr")),
         ]),
         s_return(e_var("result")),
+    ]
+}
+
+/// Reproduces `OFFSET_NAME_SRC` (#350).
+pub(super) fn offset_name() -> Vec<Stmt> {
+    vec![
+        s_assign("len", e_call("strlen", vec![e_var("text")])),
+        s_if(
+            e_binop(e_binop(e_var("len"), BinOp::Lt, e_int(2)), BinOp::Or, e_binop(e_var("len"), BinOp::Gt, e_int(6))),
+            vec![
+                s_return(e_str("")),
+            ],
+            vec![],
+            None,
+        ),
+        s_assign("sign", e_call("substr", vec![e_var("text"), e_int(0), e_int(1)])),
+        s_if(
+            e_binop(e_binop(e_var("sign"), BinOp::StrictNotEq, e_str("+")), BinOp::And, e_binop(e_var("sign"), BinOp::StrictNotEq, e_str("-"))),
+            vec![
+                s_return(e_str("")),
+            ],
+            vec![],
+            None,
+        ),
+        s_assign("digits", e_call("str_replace", vec![e_str(":"), e_str(""), e_call("substr", vec![e_var("text"), e_int(1)])])),
+        s_assign("count", e_call("strlen", vec![e_var("digits")])),
+        s_if(
+            e_binop(e_binop(e_var("count"), BinOp::StrictEq, e_int(0)), BinOp::Or, e_not(e_call("ctype_digit", vec![e_var("digits")]))),
+            vec![
+                s_return(e_str("")),
+            ],
+            vec![],
+            None,
+        ),
+        s_if(
+            e_binop(e_var("count"), BinOp::LtEq, e_int(2)),
+            vec![
+                s_assign("hours", e_var("digits")),
+                s_assign("minutes", e_str("00")),
+            ],
+            vec![
+            (e_binop(e_var("count"), BinOp::LtEq, e_int(4)), vec![
+                s_assign("hours", e_call("substr", vec![e_var("digits"), e_int(0), e_binop(e_var("count"), BinOp::Sub, e_int(2))])),
+                s_assign("minutes", e_call("substr", vec![e_var("digits"), e_binop(e_var("count"), BinOp::Sub, e_int(2))])),
+            ]),
+        ],
+            Some(vec![
+            s_return(e_str("")),
+        ]),
+        ),
+        s_if(
+            e_binop(e_call("strlen", vec![e_var("hours")]), BinOp::StrictEq, e_int(1)),
+            vec![
+                s_assign("hours", e_binop(e_str("0"), BinOp::Concat, e_var("hours"))),
+            ],
+            vec![],
+            None,
+        ),
+        s_return(e_binop(e_binop(e_binop(e_var("sign"), BinOp::Concat, e_var("hours")), BinOp::Concat, e_str(":")), BinOp::Concat, e_var("minutes"))),
+    ]
+}
+
+/// Reproduces `STRING_ZONE_SRC` (#350).
+pub(super) fn string_zone() -> Vec<Stmt> {
+    vec![
+        s_assign("text", e_call("rtrim", vec![e_var("datetime")])),
+        s_assign("len", e_call("strlen", vec![e_var("text")])),
+        s_if(
+            e_binop(e_var("len"), BinOp::Lt, e_int(2)),
+            vec![
+                s_return(e_str("")),
+            ],
+            vec![],
+            None,
+        ),
+        s_assign("last", e_call("substr", vec![e_var("text"), e_binop(e_var("len"), BinOp::Sub, e_int(1)), e_int(1)])),
+        s_if(
+            e_binop(e_binop(e_binop(e_var("last"), BinOp::StrictEq, e_str("Z")), BinOp::Or, e_binop(e_var("last"), BinOp::StrictEq, e_str("z"))), BinOp::And, e_call("ctype_digit", vec![e_call("substr", vec![e_var("text"), e_binop(e_var("len"), BinOp::Sub, e_int(2)), e_int(1)])])),
+            vec![
+                s_return(e_str("Z")),
+            ],
+            vec![],
+            None,
+        ),
+        s_assign("k", e_binop(e_var("len"), BinOp::Sub, e_int(1))),
+        s_while(e_binop(e_var("k"), BinOp::Gt, e_int(0)), vec![
+            s_assign("c", e_call("substr", vec![e_var("text"), e_var("k"), e_int(1)])),
+            s_if(
+                e_binop(e_binop(e_var("c"), BinOp::StrictNotEq, e_str(":")), BinOp::And, e_not(e_call("ctype_digit", vec![e_var("c")]))),
+                vec![
+                    s_break(1),
+                ],
+                vec![],
+                None,
+            ),
+            s_assign("k", e_binop(e_var("k"), BinOp::Sub, e_int(1))),
+        ]),
+        s_assign("c", e_call("substr", vec![e_var("text"), e_var("k"), e_int(1)])),
+        s_if(
+            e_binop(e_binop(e_var("c"), BinOp::StrictNotEq, e_str("+")), BinOp::And, e_binop(e_var("c"), BinOp::StrictNotEq, e_str("-"))),
+            vec![
+                s_return(e_str("")),
+            ],
+            vec![],
+            None,
+        ),
+        s_if(
+            e_not(e_call("str_contains", vec![e_call("substr", vec![e_var("text"), e_int(0), e_var("k")]), e_str(":")])),
+            vec![
+                s_return(e_str("")),
+            ],
+            vec![],
+            None,
+        ),
+        s_return(e_self_call("__elephc_offset_name", vec![e_call("substr", vec![e_var("text"), e_var("k")])])),
     ]
 }

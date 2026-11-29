@@ -61,6 +61,11 @@ if ($timezone === null) {
     $this->timezone_name = $__fixed ? strtoupper($tzname) : $tzname;
     $this->__elephc_fixed_zone = $__fixed;
 }
+$__zone = DateTime::__elephc_string_zone($datetime);
+if ($__zone !== "") {
+    $this->timezone_name = $__zone;
+    $this->__elephc_fixed_zone = true;
+}
 "#;
 
 /// `DateTime`/`DateTimeImmutable::__construct(string $datetime = "now", ?DateTimeZone $timezone = null)`
@@ -300,6 +305,84 @@ pub(super) fn datetime_abbr_offset() -> ClassMethod {
         return_type: Some(TypeExpr::Int),
         by_ref_return: false,
         body: super::bodies::abbr_offset(),
+        span: dummy(),
+        attributes: Vec::new(),
+    }
+}
+
+/// PHP source for `DateTime::__elephc_offset_name($text)` (#350): an offset spelling (`+5`, `+05`,
+/// `+0530`, `+05:30`) as the `+HH:MM` name PHP gives its zone, or `""` for anything else.
+#[cfg(test)]
+pub(super) const OFFSET_NAME_SRC: &str = r#"<?php
+$len = strlen($text);
+if ($len < 2 || $len > 6) { return ""; }
+$sign = substr($text, 0, 1);
+if ($sign !== "+" && $sign !== "-") { return ""; }
+$digits = str_replace(":", "", substr($text, 1));
+$count = strlen($digits);
+if ($count === 0 || !ctype_digit($digits)) { return ""; }
+if ($count <= 2) {
+    $hours = $digits;
+    $minutes = "00";
+} elseif ($count <= 4) {
+    $hours = substr($digits, 0, $count - 2);
+    $minutes = substr($digits, $count - 2);
+} else {
+    return "";
+}
+if (strlen($hours) === 1) { $hours = "0" . $hours; }
+return $sign . $hours . ":" . $minutes;
+"#;
+
+/// PHP source for `DateTime::__elephc_string_zone($datetime)` (#350): the zone a date/time string
+/// ends with, `Z` after a digit or a UTC offset after a time, as its name; `""` when it gives none.
+#[cfg(test)]
+pub(super) const STRING_ZONE_SRC: &str = r#"<?php
+$text = rtrim($datetime);
+$len = strlen($text);
+if ($len < 2) { return ""; }
+$last = substr($text, $len - 1, 1);
+if (($last === "Z" || $last === "z") && ctype_digit(substr($text, $len - 2, 1))) { return "Z"; }
+$k = $len - 1;
+while ($k > 0) {
+    $c = substr($text, $k, 1);
+    if ($c !== ":" && !ctype_digit($c)) { break; }
+    $k = $k - 1;
+}
+$c = substr($text, $k, 1);
+if ($c !== "+" && $c !== "-") { return ""; }
+if (!str_contains(substr($text, 0, $k), ":")) { return ""; }
+return self::__elephc_offset_name(substr($text, $k));
+"#;
+
+/// Builds the internal static `DateTime::__elephc_offset_name(string $text): string` (#350).
+pub(super) fn datetime_offset_name() -> ClassMethod {
+    static_string_helper("__elephc_offset_name", "text", super::bodies::offset_name())
+}
+
+/// Builds the internal static `DateTime::__elephc_string_zone(string $datetime): string` (#350).
+pub(super) fn datetime_string_zone() -> ClassMethod {
+    static_string_helper("__elephc_string_zone", "datetime", super::bodies::string_zone())
+}
+
+/// Builds a public static `DateTime` helper taking one string and answering a string.
+fn static_string_helper(name: &str, param: &str, body: Vec<Stmt>) -> ClassMethod {
+    ClassMethod {
+        type_params: Vec::new(),
+        name: name.to_string(),
+        visibility: Visibility::Public,
+        is_static: true,
+        is_abstract: false,
+        is_final: false,
+        has_body: true,
+        params: vec![(param.to_string(), Some(TypeExpr::Str), None, false)],
+        param_attributes: Vec::new(),
+        variadic: None,
+        variadic_by_ref: false,
+        variadic_type: None,
+        return_type: Some(TypeExpr::Str),
+        by_ref_return: false,
+        body,
         span: dummy(),
         attributes: Vec::new(),
     }
