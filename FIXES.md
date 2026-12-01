@@ -1,7 +1,7 @@
 # Fixes not upstream yet
 
-This fork carries 263 fix and feature commits that upstream elephc (`f355c379ef`) does not have.
-14 of them are in an open pull request on [illegalstudio/elephc](https://github.com/illegalstudio/elephc/pulls); the rest are not sent.
+This fork carries 264 fix and feature commits that upstream elephc (`2d78d2217a`) does not have.
+15 of them are in an open pull request on [illegalstudio/elephc](https://github.com/illegalstudio/elephc/pulls); the rest are not sent.
 The list should shrink: a row leaves when upstream merges the fix, or fixes the same bug its own way,
 and the fork drops its copy at the next sync.
 
@@ -270,5 +270,6 @@ Generated from `git log upstream/main..main` and our upstream pull requests. Do 
 | [`4def4bb48f`](https://github.com/Ignibyte/aic_compiler/commit/4def4bb48f) | fix | - | get_debug_type() names anonymous classes without get_parent_class() | not sent |
 | [`8813acd7de`](https://github.com/Ignibyte/aic_compiler/commit/8813acd7de) | fix | - | separate a shared descriptor set in stream_select() | not sent |
 | [`dea39ce97a`](https://github.com/Ignibyte/aic_compiler/commit/dea39ce97a) | fix | - | keep a callable parameter's signature per call site | not sent |
-| [`b8c5a6985f`](https://github.com/Ignibyte/aic_compiler/commit/b8c5a6985f) | fix | - | a scalar local a loop may set to null keeps its entry value | [#2560](https://github.com/illegalstudio/elephc/pull/2560) |
 | [`6e8dcb7200`](https://github.com/Ignibyte/aic_compiler/commit/6e8dcb7200) | fix | - | a DateTime takes the zone its string gives | not sent |
+| [`c2882701d4`](https://github.com/Ignibyte/aic_compiler/commit/c2882701d4) | fix | - | a merge of constant-array element reads keeps the element type | [#2590](https://github.com/illegalstudio/elephc/pull/2590) |
+| [`de46382ea7`](https://github.com/Ignibyte/aic_compiler/commit/de46382ea7) | feat | - | bitwise operators on strings apply byte by byte | [#2591](https://github.com/illegalstudio/elephc/pull/2591) |
